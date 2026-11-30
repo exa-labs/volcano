@@ -33,7 +33,6 @@ import (
 	"k8s.io/klog/v2"
 
 	batchv1alpha1 "volcano.sh/apis/pkg/apis/batch/v1alpha1"
-	"volcano.sh/apis/pkg/apis/helpers"
 	scheduling "volcano.sh/apis/pkg/apis/scheduling/v1beta1"
 	topologyv1alpha1 "volcano.sh/apis/pkg/apis/topology/v1alpha1"
 	"volcano.sh/volcano/pkg/controllers/util"
@@ -42,6 +41,46 @@ import (
 const (
 	controllerRevisionHashLabelKey = "controller-revision-hash"
 )
+
+// knownGangWorkloadKinds enumerates the native Kubernetes workload controllers
+// that volcano treats as a gang: multiple identical pod replicas that share a
+// single PodGroup keyed on the controller's UID. Volcano's upper-resource
+// annotation inheritance in getAnnotationsFromUpperRes only understands these
+// four kinds, so owner-UID keying is only meaningful for them. For any other
+// controller kind (e.g. FlyteWorkflow, ArgoWorkflow, Tekton PipelineRun, user
+// CRDs) the owner represents a DAG of heterogeneous tasks, not replicas, and
+// collapsing those pods into one PG is incorrect — each pod gets its own PG.
+var knownGangWorkloadKinds = map[string]struct{}{
+	"ReplicaSet":  {},
+	"DaemonSet":   {},
+	"StatefulSet": {},
+	"Job":         {},
+}
+
+// gangControllerOwnerRef returns the first controller OwnerReference on the pod
+// whose Kind is a known gang workload kind, or nil if none exists.
+func gangControllerOwnerRef(pod *v1.Pod) *metav1.OwnerReference {
+	for i, ref := range pod.OwnerReferences {
+		if ref.Controller == nil || !*ref.Controller {
+			continue
+		}
+		if _, ok := knownGangWorkloadKinds[ref.Kind]; ok {
+			return &pod.OwnerReferences[i]
+		}
+	}
+	return nil
+}
+
+// generatePodGroupName derives the PodGroup name for a pod. Pods owned by a
+// known gang workload controller share a PodGroup keyed on the controller's
+// UID; pods with any other (or no) controller OwnerReference get a per-pod
+// PodGroup keyed on the pod's own UID.
+func generatePodGroupName(pod *v1.Pod) string {
+	if ref := gangControllerOwnerRef(pod); ref != nil {
+		return batchv1alpha1.PodgroupNamePrefix + string(ref.UID)
+	}
+	return batchv1alpha1.PodgroupNamePrefix + string(pod.UID)
+}
 
 type podRequest struct {
 	podName      string
@@ -74,11 +113,23 @@ func (pg *pgcontroller) addReplicaSet(obj interface{}) {
 
 	if *rs.Spec.Replicas == 0 {
 		pgName := batchv1alpha1.PodgroupNamePrefix + string(rs.UID)
-		klog.V(4).Infof("Delete podgroup %s for replicaset %s/%s spec.replicas == 0",
-			pgName, rs.Namespace, rs.Name)
-		err := pg.vcClient.SchedulingV1beta1().PodGroups(rs.Namespace).Delete(context.TODO(), pgName, metav1.DeleteOptions{})
-		if err != nil && !apierrors.IsNotFound(err) {
-			klog.Errorf("Failed to delete PodGroup <%s/%s>: %v", rs.Namespace, pgName, err)
+		// Every new Deployment ReplicaSet is created at replicas=0 and scaled up
+		// right after, and the pod watch may deliver the pod (and its PodGroup)
+		// before this stale replicas=0 event arrives. Deleting then would leave
+		// the pod annotated to a PodGroup that no longer exists, which the
+		// scheduler ignores and this controller never revisits.
+		if live, err := pg.activePodsOwnedBy(rs); err != nil {
+			klog.Errorf("Failed to list pods for ReplicaSet %s, not deleting PodGroup %s: %v", klog.KObj(rs), pgName, err)
+		} else if len(live) > 0 {
+			klog.V(4).Infof("Skip deleting podgroup %s for replicaset %s/%s spec.replicas == 0: it still owns %d active pod(s), e.g. %s",
+				pgName, rs.Namespace, rs.Name, len(live), klog.KObj(live[0]))
+		} else {
+			klog.V(4).Infof("Delete podgroup %s for replicaset %s/%s spec.replicas == 0",
+				pgName, rs.Namespace, rs.Name)
+			err := pg.vcClient.SchedulingV1beta1().PodGroups(rs.Namespace).Delete(context.TODO(), pgName, metav1.DeleteOptions{})
+			if err != nil && !apierrors.IsNotFound(err) {
+				klog.Errorf("Failed to delete PodGroup <%s/%s>: %v", rs.Namespace, pgName, err)
+			}
 		}
 	}
 
@@ -116,6 +167,34 @@ func (pg *pgcontroller) addReplicaSet(obj interface{}) {
 
 func (pg *pgcontroller) updateReplicaSet(oldObj, newObj interface{}) {
 	pg.addReplicaSet(newObj)
+}
+
+// activePodsOwnedBy returns the cached pods that match the ReplicaSet's
+// selector, are controlled by it, and are active in the sense the ReplicaSet
+// controller uses for status.replicas: not terminating and not in a terminal
+// phase. Terminating pods do not count, so a genuine scale-down to zero (a spec
+// update, then a status update once the pods are marked for deletion) still
+// deletes the PodGroup on the status update.
+func (pg *pgcontroller) activePodsOwnedBy(rs *appsv1.ReplicaSet) ([]*v1.Pod, error) {
+	selector, err := metav1.LabelSelectorAsSelector(rs.Spec.Selector)
+	if err != nil {
+		return nil, err
+	}
+	pods, err := pg.podLister.Pods(rs.Namespace).List(selector)
+	if err != nil {
+		return nil, err
+	}
+	active := make([]*v1.Pod, 0, len(pods))
+	for _, pod := range pods {
+		if !metav1.IsControlledBy(pod, rs) {
+			continue
+		}
+		if pod.DeletionTimestamp != nil || pod.Status.Phase == v1.PodSucceeded || pod.Status.Phase == v1.PodFailed {
+			continue
+		}
+		active = append(active, pod)
+	}
+	return active, nil
 }
 
 func (pg *pgcontroller) addStatefulSet(obj interface{}) {
@@ -291,7 +370,7 @@ func (pg *pgcontroller) inheritUpperAnnotations(upperAnnotations map[string]stri
 }
 
 func (pg *pgcontroller) createNormalPodPGIfNotExist(pod *v1.Pod) error {
-	pgName := helpers.GeneratePodgroupName(pod)
+	pgName := generatePodGroupName(pod)
 
 	if _, err := pg.pgLister.PodGroups(pod.Namespace).Get(pgName); err != nil {
 		if !apierrors.IsNotFound(err) {
@@ -316,13 +395,45 @@ func (pg *pgcontroller) createNormalPodPGIfNotExist(pod *v1.Pod) error {
 		}
 	}
 
-	return pg.updatePodAnnotations(pod, pgName)
+	if err := pg.updatePodAnnotations(pod, pgName); err != nil {
+		return err
+	}
+	return pg.ensurePodGroupStillExists(pod, pgName)
+}
+
+// ensurePodGroupStillExists re-reads the PodGroup from the API server after the
+// pod has been annotated with its name and recreates it if it is gone. Between
+// the Create above and the annotation Patch, a concurrent ReplicaSet handler may
+// have deleted the PodGroup (see addReplicaSet). Once annotated, the pod is never
+// handled again — processNextReq returns early on the annotation — so this is the
+// last point at which the controller can notice. A live Get rather than the
+// lister: the lister may not have observed the delete yet.
+func (pg *pgcontroller) ensurePodGroupStillExists(pod *v1.Pod, pgName string) error {
+	_, err := pg.vcClient.SchedulingV1beta1().PodGroups(pod.Namespace).Get(context.TODO(), pgName, metav1.GetOptions{})
+	if err == nil {
+		return nil
+	}
+	if !apierrors.IsNotFound(err) {
+		klog.Errorf("Failed to re-check PodGroup <%s/%s> for Pod <%s/%s>: %v",
+			pod.Namespace, pgName, pod.Namespace, pod.Name, err)
+		return err
+	}
+
+	klog.Warningf("PodGroup <%s/%s> disappeared while Pod <%s/%s> was being bound to it; recreating",
+		pod.Namespace, pgName, pod.Namespace, pod.Name)
+	podGroup := pg.buildPodGroupFromPod(pod, pgName)
+	if _, err := pg.vcClient.SchedulingV1beta1().PodGroups(pod.Namespace).Create(context.TODO(), podGroup, metav1.CreateOptions{}); err != nil && !apierrors.IsAlreadyExists(err) {
+		klog.Errorf("Failed to recreate PodGroup <%s/%s> for Pod <%s/%s>: %v",
+			pod.Namespace, pgName, pod.Namespace, pod.Name, err)
+		return err
+	}
+	return nil
 }
 
 // When statefulSet is updated, its associated pod template may change.
 // In such cases, we need to update the corresponding PodGroup simultaneously.
 func (pg *pgcontroller) createOrUpdateNormalPodPG(pod *v1.Pod) error {
-	pgName := helpers.GeneratePodgroupName(pod)
+	pgName := generatePodGroupName(pod)
 
 	if podGroup, err := pg.pgLister.PodGroups(pod.Namespace).Get(pgName); err != nil {
 		if !apierrors.IsNotFound(err) {
@@ -494,14 +605,14 @@ func (pg *pgcontroller) shouldUpdateExistingPodGroup(podGroup *scheduling.PodGro
 }
 
 func newPGOwnerReferences(pod *v1.Pod) []metav1.OwnerReference {
-	if len(pod.OwnerReferences) != 0 {
-		for _, ownerReference := range pod.OwnerReferences {
-			if ownerReference.Controller != nil && *ownerReference.Controller {
-				return pod.OwnerReferences
-			}
-		}
+	// Known gang workloads keep the pod's controller OwnerReferences so the PG
+	// is owned by the gang controller and survives individual pod restarts.
+	if gangControllerOwnerRef(pod) != nil {
+		return pod.OwnerReferences
 	}
 
+	// For non-gang owners (arbitrary CRs such as FlyteWorkflow) and for bare
+	// pods, the PG is per-pod and should be garbage collected with the pod.
 	gvk := schema.GroupVersionKind{
 		Group:   v1.SchemeGroupVersion.Group,
 		Version: v1.SchemeGroupVersion.Version,
