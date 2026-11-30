@@ -589,9 +589,9 @@ func planCapacityUpgrades(
 				describe: func() (string, string, string, []*api.TaskInfo) {
 					target, displaced := moveTargets(over, nodes, conf.NodeLabelKey)
 					outcome := "skipped"
-					switch {
-					case final == nil:
-					case final == over:
+					switch final {
+					case nil:
+					case over:
 						outcome = "moved"
 					default:
 						movedTo, _ := moveTargets(final, nodes, conf.NodeLabelKey)
