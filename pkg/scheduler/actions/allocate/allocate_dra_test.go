@@ -399,8 +399,8 @@ func TestAllocateDRAPipelinedStatementUnreservesOnSessionClose(t *testing.T) {
 			[]v1.ResourceClaim{{Name: "gpu", Request: "gpu"}}, []v1.PodResourceClaim{{Name: "gpu", ResourceClaimName: ptr.To("claim2")}})
 
 		test := uthelper.TestCommonStruct{
-			Name:    "pipelined DRA gang releases reservations at session close",
-			Plugins: map[string]framework.PluginBuilder{gang.PluginName: gang.New, predicates.PluginName: predicates.New},
+			Name:           "pipelined DRA gang releases reservations at session close",
+			Plugins:        map[string]framework.PluginBuilder{gang.PluginName: gang.New, predicates.PluginName: predicates.New},
 			ResourceClaims: []*resourcev1.ResourceClaim{claim1, claim2},
 			ResourceSlices: []*resourcev1.ResourceSlice{
 				util.BuildResourceSlice("n1-slice1", "gpu.example.com", "n1",
