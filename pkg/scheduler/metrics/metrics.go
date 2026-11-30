@@ -180,6 +180,14 @@ var (
 		[]string{"action"},
 	)
 
+	preemptionBackoffSkips = promauto.NewCounter(
+		prometheus.CounterOpts{
+			Subsystem: VolcanoSubSystemName,
+			Name:      "preemption_backoff_skips_total",
+			Help:      "Number of times a starving job was skipped by the preempt action because its previous preemption attempts failed and it is backing off",
+		},
+	)
+
 	unscheduleTaskCount = promauto.NewGaugeVec(
 		prometheus.GaugeOpts{
 			Subsystem: VolcanoSubSystemName,
@@ -339,6 +347,11 @@ func RegisterEvictionTransaction(action string) {
 		return
 	}
 	evictionTransactions.WithLabelValues(action).Inc()
+}
+
+// RegisterPreemptionBackoffSkip records a starving job skipped by preemption backoff
+func RegisterPreemptionBackoffSkip() {
+	preemptionBackoffSkips.Inc()
 }
 
 // UpdateUnscheduleTaskCount records total number of unscheduleable tasks

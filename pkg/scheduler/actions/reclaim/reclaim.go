@@ -180,7 +180,18 @@ func (ra *Action) Execute(ssn *framework.Session) {
 func (ra *Action) reclaimForTask(ssn *framework.Session, stmt *framework.Statement, task *api.TaskInfo, job *api.JobInfo) {
 	totalNodes := ssn.FilterOutUnschedulableAndUnresolvableNodesForTask(task)
 	predicateHelper := util.NewPredicateHelper()
-	predicateNodes, _ := predicateHelper.PredicateNodes(task, totalNodes, ssn.PredicateForPreemptAction, ra.enablePredicateErrorCache, ssn.NodesInShard)
+	predicateNodes, fitErrors := predicateHelper.PredicateNodes(task, totalNodes, ssn.PredicateForPreemptAction, ra.enablePredicateErrorCache, ssn.NodesInShard)
+	// When no node passes predicate filtering, fall back to nodes that failed
+	// only due to insufficient resources — reclaiming victims on those nodes
+	// can free the needed capacity.
+	if len(predicateNodes) == 0 && fitErrors != nil {
+		for _, node := range totalNodes {
+			fitErr := fitErrors.GetNodeError(node.Name)
+			if fitErr == nil || fitErr.CanBeSolvedByPreemption() {
+				predicateNodes = append(predicateNodes, node)
+			}
+		}
+	}
 	predicateNodesByShard := util.GetPredicatedNodeByShard(predicateNodes, ssn.NodesInShard)
 	var predicateNodesByShardFlattened []*api.NodeInfo
 	for _, nodes := range predicateNodesByShard {

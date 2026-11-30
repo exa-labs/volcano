@@ -28,6 +28,8 @@ import (
 	"fmt"
 	"math"
 	"math/rand"
+	"slices"
+	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -35,6 +37,7 @@ import (
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	utilerrors "k8s.io/apimachinery/pkg/util/errors"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/client-go/util/workqueue"
 	"k8s.io/klog/v2"
 
@@ -50,11 +53,29 @@ import (
 const (
 	EnableTopologyAwarePreemptionKey = "enableTopologyAwarePreemption"
 
+	// This setting has no effect unless topology-aware preemption is enabled.
+	EnableNodeOrderScoreInPreemptionKey = "enableNodeOrderScoreInPreemption"
+
+	// Scale float node-order scores for the int64 candidate comparator.
+	nodeOrderScorePrecision = 1000
+
 	TopologyAwarePreemptWorkerNumKey = "topologyAwarePreemptWorkerNum"
 
 	MinCandidateNodesPercentageKey = "minCandidateNodesPercentage"
 	MinCandidateNodesAbsoluteKey   = "minCandidateNodesAbsolute"
 	MaxCandidateNodesAbsoluteKey   = "maxCandidateNodesAbsolute"
+
+	// GangPlacementRetriesKey bounds how many times a starving job's preemption
+	// transaction is retried with the previously chosen nodes excluded when the
+	// job could not be pipelined as a whole. 0 disables retries.
+	GangPlacementRetriesKey = "gangPlacementRetries"
+
+	// PreemptionBackoffSecondsKey is the interval a starving job is skipped
+	// for after its preemption transaction is discarded; it doubles with
+	// each consecutive failure up to PreemptionMaxBackoffSecondsKey and is
+	// reset once a transaction for the job commits. 0 disables the backoff.
+	PreemptionBackoffSecondsKey    = "preemptionBackoffSeconds"
+	PreemptionMaxBackoffSecondsKey = "preemptionMaxBackoffSeconds"
 )
 
 type Action struct {
@@ -64,20 +85,34 @@ type Action struct {
 
 	enableTopologyAwarePreemption bool
 
+	enableNodeOrderScoreInPreemption bool
+
 	topologyAwarePreemptWorkerNum int
 	minCandidateNodesPercentage   int
 	minCandidateNodesAbsolute     int
 	maxCandidateNodesAbsolute     int
+	gangPlacementRetries          int
+	preemptionBackoffSeconds      int
+	preemptionMaxBackoffSeconds   int
+
+	// backoff persists across sessions: the action is registered once and
+	// Execute is called on the same instance every scheduling cycle.
+	backoff *preemptBackoff
 }
 
 func New() *Action {
 	return &Action{
-		enablePredicateErrorCache:     true,
-		enableTopologyAwarePreemption: false,
-		topologyAwarePreemptWorkerNum: 16,
-		minCandidateNodesPercentage:   10,
-		minCandidateNodesAbsolute:     1,
-		maxCandidateNodesAbsolute:     100,
+		enablePredicateErrorCache:        true,
+		enableTopologyAwarePreemption:    false,
+		enableNodeOrderScoreInPreemption: true,
+		topologyAwarePreemptWorkerNum:    16,
+		minCandidateNodesPercentage:      10,
+		minCandidateNodesAbsolute:        1,
+		maxCandidateNodesAbsolute:        100,
+		gangPlacementRetries:             2,
+		preemptionBackoffSeconds:         0,
+		preemptionMaxBackoffSeconds:      60,
+		backoff:                          newPreemptBackoff(),
 	}
 }
 
@@ -91,10 +126,18 @@ func (pmpt *Action) parseArguments(ssn *framework.Session) {
 	arguments := framework.GetArgOfActionFromConf(ssn.Configurations, pmpt.Name())
 	arguments.GetBool(&pmpt.enablePredicateErrorCache, conf.EnablePredicateErrCacheKey)
 	arguments.GetBool(&pmpt.enableTopologyAwarePreemption, EnableTopologyAwarePreemptionKey)
+	arguments.GetBool(&pmpt.enableNodeOrderScoreInPreemption, EnableNodeOrderScoreInPreemptionKey)
 	arguments.GetInt(&pmpt.topologyAwarePreemptWorkerNum, TopologyAwarePreemptWorkerNumKey)
 	arguments.GetInt(&pmpt.minCandidateNodesPercentage, MinCandidateNodesPercentageKey)
 	arguments.GetInt(&pmpt.minCandidateNodesAbsolute, MinCandidateNodesAbsoluteKey)
 	arguments.GetInt(&pmpt.maxCandidateNodesAbsolute, MaxCandidateNodesAbsoluteKey)
+	arguments.GetInt(&pmpt.gangPlacementRetries, GangPlacementRetriesKey)
+	arguments.GetInt(&pmpt.preemptionBackoffSeconds, PreemptionBackoffSecondsKey)
+	arguments.GetInt(&pmpt.preemptionMaxBackoffSeconds, PreemptionMaxBackoffSecondsKey)
+	pmpt.backoff.configure(
+		time.Duration(pmpt.preemptionBackoffSeconds)*time.Second,
+		time.Duration(pmpt.preemptionMaxBackoffSeconds)*time.Second,
+	)
 	pmpt.ssn = ssn
 }
 
@@ -108,6 +151,8 @@ func (pmpt *Action) Execute(ssn *framework.Session) {
 	preemptorTasks := map[api.JobID]*util.PriorityQueue{}
 
 	underRequestByQueue := map[api.QueueID][]*api.JobInfo{}
+	starving := sets.New[api.JobID]()
+	defer func() { pmpt.backoff.prune(starving) }()
 
 	for _, job := range ssn.Jobs {
 		if job.IsPending() {
@@ -136,18 +181,20 @@ func (pmpt *Action) Execute(ssn *framework.Session) {
 			continue
 		}
 
+		starving.Insert(job.UID)
+		if pmpt.backoff.shouldSkip(job.UID) {
+			klog.V(4).Infof("Job <%s/%s> Queue <%s> skip preemption, reason: backing off after failed preemption",
+				job.Namespace, job.Name, job.Queue)
+			metrics.RegisterPreemptionBackoffSkip()
+			continue
+		}
+
 		if _, found := preemptorsMap[job.Queue]; !found {
 			preemptorsMap[job.Queue] = util.NewPriorityQueue(ssn.JobOrderFn)
 		}
 		preemptorsMap[job.Queue].Push(job)
 		underRequestByQueue[job.Queue] = append(underRequestByQueue[job.Queue], job)
-		preemptorTasks[job.UID] = util.NewPriorityQueue(ssn.TaskOrderFn)
-		for _, task := range job.TaskStatusIndex[api.Pending] {
-			if task.SchGated {
-				continue
-			}
-			preemptorTasks[job.UID].Push(task)
-		}
+		preemptorTasks[job.UID] = pendingPreemptorTasks(ssn, job)
 	}
 
 	// If plugin defines queue order function, use it to order queues.
@@ -158,7 +205,10 @@ func (pmpt *Action) Execute(ssn *framework.Session) {
 		}
 	}
 
-	ph := util.NewPredicateHelper()
+	// The predicate error cache is keyed by task role within a job, so helpers
+	// are held per job: sharing one across jobs buys nothing, and a job's
+	// helper is replaced when a placement attempt is abandoned.
+	predicateHelpers := map[api.JobID]util.PredicateHelper{}
 	// Preemption between Jobs within Queue.
 	for {
 		if queues.Empty() {
@@ -177,59 +227,12 @@ func (pmpt *Action) Execute(ssn *framework.Session) {
 
 			preemptorJob := preemptors.Pop().(*api.JobInfo)
 
-			stmt := framework.NewStatement(ssn)
-			for {
-				// If job is not request more resource, then stop preempting.
-				if !ssn.JobStarving(preemptorJob) {
-					break
-				}
-
-				// If not preemptor tasks, next job.
-				if preemptorTasks[preemptorJob.UID].Empty() {
-					klog.V(3).Infof("No preemptor task in job <%s/%s>.",
-						preemptorJob.Namespace, preemptorJob.Name)
-					break
-				}
-
-				preemptor := preemptorTasks[preemptorJob.UID].Pop().(*api.TaskInfo)
-
-				_, err := pmpt.preempt(ssn, stmt, preemptor, func(task *api.TaskInfo) bool {
-					// Ignore non running task.
-					if !api.PreemptableStatus(task.Status) {
-						return false
-					}
-					// A task with neither ordinary requests nor DRA claims cannot preempt one that has them.
-					// DRA-only tasks compete for devices, so empty ordinary requests do not
-					// disqualify them from preemption.
-					if !preemptor.HasSchedulingResourceRequests() && task.HasSchedulingResourceRequests() {
-						return false
-					}
-					if !task.Preemptable {
-						return false
-					}
-					job, found := ssn.Jobs[task.Job]
-					if !found {
-						return false
-					}
-					// Preempt other jobs within queue
-					return job.Queue == preemptorJob.Queue && preemptor.Job != task.Job
-				}, ph)
-				if err != nil {
-					klog.V(3).Infof("Preemptor <%s/%s> failed to preempt Task , err: %s", preemptor.Namespace, preemptor.Name, err)
-				}
-			}
-
 			// Commit changes only if job is pipelined, otherwise try next job.
-			if ssn.JobPipelined(preemptorJob) {
-				hasEvictions := stmt.HasEvictions()
-				stmt.Commit()
-				if hasEvictions {
-					metrics.RegisterEvictionTransaction(pmpt.Name())
-				}
-			} else {
-				stmt.Discard()
+			if !pmpt.preemptForJob(ssn, preemptorJob, preemptorTasks, predicateHelpers) {
+				pmpt.backoff.recordFailure(preemptorJob.UID)
 				continue
 			}
+			pmpt.backoff.recordSuccess(preemptorJob.UID)
 		}
 
 		// Preemption between Task within Job.
@@ -239,14 +242,7 @@ func (pmpt *Action) Execute(ssn *framework.Session) {
 			// and consumed by the "Preemption between Jobs within Queue" loop.
 			// Overwriting it here causes preemptors from other queues' starving jobs to be
 			// lost due to non-deterministic Go map iteration order in multi-queue scenarios.
-			intraJobPreemptors := util.NewPriorityQueue(ssn.TaskOrderFn)
-			for _, task := range job.TaskStatusIndex[api.Pending] {
-				// Again, skip scheduling gated tasks
-				if task.SchGated {
-					continue
-				}
-				intraJobPreemptors.Push(task)
-			}
+			intraJobPreemptors := pendingPreemptorTasks(ssn, job)
 			for {
 				if intraJobPreemptors.Empty() {
 					break
@@ -273,9 +269,14 @@ func (pmpt *Action) Execute(ssn *framework.Session) {
 
 					// Preempt tasks within job.
 					return preemptor.Job == task.Job
-				}, ph)
+				}, jobPredicateHelper(predicateHelpers, job.UID), nil)
 				if err != nil {
 					klog.V(3).Infof("Preemptor <%s/%s> failed to preempt Task , err: %s", preemptor.Namespace, preemptor.Name, err)
+				}
+				hasEvictions := stmt.HasEvictions()
+				stmt.Commit()
+				if hasEvictions {
+					metrics.RegisterEvictionTransaction(pmpt.Name())
 				}
 
 				// Only commit if preemption was successful, otherwise discard to rollback evictions.
@@ -284,11 +285,8 @@ func (pmpt *Action) Execute(ssn *framework.Session) {
 					stmt.Discard()
 					break
 				}
-				hasEvictions := stmt.HasEvictions()
-				stmt.Commit()
-				if hasEvictions {
-					metrics.RegisterEvictionTransaction(pmpt.Name())
-				}
+				pmpt.commit(stmt)
+				pmpt.backoff.recordSuccess(job.UID)
 			}
 		}
 	}
@@ -296,12 +294,165 @@ func (pmpt *Action) Execute(ssn *framework.Session) {
 
 func (pmpt *Action) UnInitialize() {}
 
+// pendingPreemptorTasks queues the job's pending, non-gated tasks in task order.
+func pendingPreemptorTasks(ssn *framework.Session, job *api.JobInfo) *util.PriorityQueue {
+	tasks := util.NewPriorityQueue(ssn.TaskOrderFn)
+	for _, task := range job.TaskStatusIndex[api.Pending] {
+		if task.SchGated {
+			continue
+		}
+		tasks.Push(task)
+	}
+	return tasks
+}
+
+// jobPredicateHelper returns the job's predicate helper, creating it on first use.
+func jobPredicateHelper(helpers map[api.JobID]util.PredicateHelper, jobID api.JobID) util.PredicateHelper {
+	if helper, found := helpers[jobID]; found {
+		return helper
+	}
+	helper := util.NewPredicateHelper()
+	helpers[jobID] = helper
+	return helper
+}
+
+// pipelinedNodes returns the nodes hosting the job's pipelined tasks, skipping
+// tasks listed in ignore (those pipelined by an earlier, committed statement).
+func pipelinedNodes(job *api.JobInfo, ignore sets.Set[api.TaskID]) sets.Set[string] {
+	nodes := sets.New[string]()
+	for uid, task := range job.TaskStatusIndex[api.Pipelined] {
+		if !ignore.Has(uid) {
+			nodes.Insert(task.NodeName)
+		}
+	}
+	return nodes
+}
+
+// preemptForJob runs preemption transactions for a starving job until one
+// leaves the job pipelined and is committed, or the retry budget is spent.
+//
+// Tasks are placed one at a time, so the node chosen for an early task can
+// leave later tasks with no candidate at all — e.g. a gang bound together by
+// a topology pod affinity whose first task lands in a domain that has no
+// other preemptable node. A single pass would discard the transaction every
+// session and the job would starve indefinitely while a viable placement
+// existed elsewhere. Each retry excludes the nodes the previous attempt
+// pipelined onto, steering the whole gang into a different region of the
+// cluster.
+//
+// Each retry replaces the job's predicate helper: its error cache is keyed
+// by task role, so failures recorded for one sibling under the abandoned
+// placement would otherwise be replayed against the others — in this attempt
+// and in every later use of the helper for this job.
+//
+// Returns whether the transaction was committed.
+func (pmpt *Action) preemptForJob(
+	ssn *framework.Session,
+	job *api.JobInfo,
+	preemptorTasks map[api.JobID]*util.PriorityQueue,
+	predicateHelpers map[api.JobID]util.PredicateHelper,
+) bool {
+	committedTasks := sets.KeySet(job.TaskStatusIndex[api.Pipelined])
+	excludedNodes := sets.New[string]()
+	for attempt := 0; ; attempt++ {
+		stmt := framework.NewStatement(ssn)
+		pmpt.preemptJobTasks(ssn, stmt, job, preemptorTasks[job.UID], jobPredicateHelper(predicateHelpers, job.UID), excludedNodes)
+		if ssn.JobPipelined(job) {
+			hasEvictions := stmt.HasEvictions()
+			stmt.Commit()
+			if hasEvictions {
+				metrics.RegisterEvictionTransaction(pmpt.Name())
+			}
+			return true
+		}
+
+		chosen := pipelinedNodes(job, committedTasks)
+		stmt.Discard()
+
+		if attempt >= pmpt.gangPlacementRetries || chosen.Len() == 0 {
+			if attempt > 0 {
+				clearLastTxContexts(job)
+			}
+			return false
+		}
+
+		klog.V(3).Infof("Job <%s/%s> not pipelined after placing tasks on %v, retrying preemption without those nodes",
+			job.Namespace, job.Name, sets.List(chosen))
+		excludedNodes = excludedNodes.Union(chosen)
+		predicateHelpers[job.UID] = util.NewPredicateHelper()
+		preemptorTasks[job.UID] = pendingPreemptorTasks(ssn, job)
+	}
+}
+
+// clearLastTxContexts drops the transaction context Discard left on the job's
+// pending tasks. After a retried placement fails for good, that context is
+// the last attempt's, made with the better nodes excluded; publishing it as
+// the tasks' scheduling reason and nominated node would steer allocate's
+// next session toward the worst placement tried.
+func clearLastTxContexts(job *api.JobInfo) {
+	for _, task := range job.TaskStatusIndex[api.Pending] {
+		task.ClearLastTxContext()
+	}
+}
+
+// preemptJobTasks preempts for the job's queued tasks in order within a single
+// statement, stopping once the job is no longer starving or no tasks remain.
+func (pmpt *Action) preemptJobTasks(
+	ssn *framework.Session,
+	stmt *framework.Statement,
+	job *api.JobInfo,
+	tasks *util.PriorityQueue,
+	predicateHelper util.PredicateHelper,
+	excludedNodes sets.Set[string],
+) {
+	for {
+		// If job is not request more resource, then stop preempting.
+		if !ssn.JobStarving(job) {
+			break
+		}
+
+		// If not preemptor tasks, next job.
+		if tasks.Empty() {
+			klog.V(3).Infof("No preemptor task in job <%s/%s>.", job.Namespace, job.Name)
+			break
+		}
+
+		preemptor := tasks.Pop().(*api.TaskInfo)
+
+		_, err := pmpt.preempt(ssn, stmt, preemptor, func(task *api.TaskInfo) bool {
+			// Ignore non running task.
+			if !api.PreemptableStatus(task.Status) {
+				return false
+			}
+			// A task with neither ordinary requests nor DRA claims cannot preempt one that has them.
+			// DRA-only tasks compete for devices, so empty ordinary requests do not
+			// disqualify them from preemption.
+			if !preemptor.HasSchedulingResourceRequests() && task.HasSchedulingResourceRequests() {
+				return false
+			}
+			if !task.Preemptable {
+				return false
+			}
+			victimJob, found := ssn.Jobs[task.Job]
+			if !found {
+				return false
+			}
+			// Preempt other jobs within queue
+			return victimJob.Queue == job.Queue && preemptor.Job != task.Job
+		}, predicateHelper, excludedNodes)
+		if err != nil {
+			klog.V(3).Infof("Preemptor <%s/%s> failed to preempt Task , err: %s", preemptor.Namespace, preemptor.Name, err)
+		}
+	}
+}
+
 func (pmpt *Action) preempt(
 	ssn *framework.Session,
 	stmt *framework.Statement,
 	preemptor *api.TaskInfo,
 	filter func(*api.TaskInfo) bool,
 	predicateHelper util.PredicateHelper,
+	excludedNodes sets.Set[string],
 ) (bool, error) {
 	// Policy-only eligibility (e.g. preemptionPolicy=Never) does not depend on predicates.
 	if err := pmpt.taskEligibleToPreempt(preemptor); err != nil {
@@ -319,7 +470,31 @@ func (pmpt *Action) preempt(
 
 	// we should filter out those nodes that are UnschedulableAndUnresolvable status got in allocate action
 	allNodes := ssn.FilterOutUnschedulableAndUnresolvableNodesForTask(preemptor)
-	predicateNodes, _ := predicateHelper.PredicateNodes(preemptor, allNodes, ssn.PredicateForPreemptAction, pmpt.enablePredicateErrorCache, ssn.NodesInShard)
+	if excludedNodes.Len() > 0 {
+		// Drop the nodes abandoned gang placement attempts chose before
+		// PredicateNodes samples its candidates, so the exclusion cannot
+		// shrink an already truncated sample.
+		allNodes = slices.DeleteFunc(slices.Clone(allNodes), func(n *api.NodeInfo) bool {
+			return excludedNodes.Has(n.Name)
+		})
+	}
+	predicateNodes, fitErrors := predicateHelper.PredicateNodes(preemptor, allNodes, ssn.PredicateForPreemptAction, pmpt.enablePredicateErrorCache, ssn.NodesInShard)
+
+	// When predicate filtering returns no candidates the cluster is effectively
+	// fully utilised — exactly when preemption is most needed. Fall back to the
+	// resource-constrained subset of allNodes (i.e. exclude nodes newly marked
+	// UnschedulableAndUnresolvable by predicate plugins, e.g. nodeSelector or
+	// affinity mismatches discovered at predicate time) so victim selection can
+	// still run. Structurally incompatible nodes are skipped because preemption
+	// can never make them schedulable for this task.
+	if len(predicateNodes) == 0 && fitErrors != nil {
+		unresolvable := fitErrors.GetUnschedulableAndUnresolvableNodes()
+		for _, n := range allNodes {
+			if _, skip := unresolvable[n.Name]; !skip {
+				predicateNodes = append(predicateNodes, n)
+			}
+		}
+	}
 
 	candidateNodes := util.GetPredicatedNodeByShard(predicateNodes, ssn.NodesInShard)
 	var preemptSuccess bool
@@ -344,9 +519,7 @@ func (pmpt *Action) normalPreempt(
 	filter func(*api.TaskInfo) bool,
 	predicateNodes []*api.NodeInfo,
 ) (bool, error) {
-	nodeScores := util.PrioritizeNodes(preemptor, predicateNodes, ssn.BatchNodeOrderFn, ssn.NodeOrderMapFn, ssn.NodeOrderReduceFn)
-
-	selectedNodes := util.SortNodes(nodeScores)
+	selectedNodes := sortNodesByGradient(ssn, preemptor, predicateNodes)
 
 	job, found := ssn.Jobs[preemptor.Job]
 	if !found {
@@ -422,6 +595,7 @@ func (pmpt *Action) normalPreempt(
 			// Pipeline succeeded: merge this node's operations into the caller's statement.
 			stmt.Merge(nodeStmt)
 			assigned = true
+
 			break
 		}
 
@@ -495,6 +669,92 @@ func (pmpt *Action) nominatedNodeEligibleToPreempt(preemptor *api.TaskInfo) erro
 	return nil
 }
 
+// pipelineOnFittingNode pipelines the preemptor without evicting anyone when
+// some node's future idle resources already fit it — typically capacity being
+// released by victims of earlier preemptions in the same session. Node-order
+// plugins (binpack et al.) choose among fitting nodes, so successive tasks of
+// a preempting job stack into holes already opened by their siblings instead
+// of each evicting a fresh victim on another node. normalPreempt gets this
+// behavior from its zero-victim path (ValidateVictims allows empty victim
+// sets); the topology-aware path requires at least one victim per candidate,
+// so without this it must evict somewhere even when eviction is unnecessary.
+func (pmpt *Action) pipelineOnFittingNode(
+	ssn *framework.Session,
+	stmt *framework.Statement,
+	preemptor *api.TaskInfo,
+	predicateNodes []*api.NodeInfo,
+) bool {
+	job, found := ssn.Jobs[preemptor.Job]
+	if !found {
+		return false
+	}
+
+	if !ssn.Allocatable(ssn.Queues[job.Queue], preemptor) {
+		return false
+	}
+
+	// predicateNodes may include nodes kept only because their predicate
+	// failures are resolvable by eviction (e.g. anti-affinity); a resource fit
+	// alone doesn't make the task runnable there, so re-check predicates
+	// against the current session state before pipelining without victims.
+	var fittingNodes []*api.NodeInfo
+	for _, node := range predicateNodes {
+		if preemptor.InitResreq.LessEqual(node.FutureIdle(), api.Zero) &&
+			ssn.PredicateFn(preemptor, node) == nil {
+			fittingNodes = append(fittingNodes, node)
+		}
+	}
+	if len(fittingNodes) == 0 {
+		return false
+	}
+
+	best := fittingNodes[0]
+	if len(fittingNodes) > 1 {
+		sortedNodes := sortNodesByGradient(ssn, preemptor, fittingNodes)
+		if len(sortedNodes) == 0 {
+			return false
+		}
+		best = sortedNodes[0]
+	}
+
+	klog.V(3).Infof("Task <%s/%s> fits future idle of Node <%s>, pipelining without evictions",
+		preemptor.Namespace, preemptor.Name, best.Name)
+
+	// Statement.Pipeline rolls itself back on failure.
+	if err := stmt.Pipeline(preemptor, best.Name, false); err != nil {
+		klog.Errorf("Failed to pipeline Task <%s/%s> on Node <%s>: %v",
+			preemptor.Namespace, preemptor.Name, best.Name, err)
+	}
+
+	// Ignore pipeline error, will be corrected in next scheduling loop.
+	return true
+}
+
+// sortNodesByGradient orders candidate nodes so that nodes whose current Idle
+// resources satisfy the task come before nodes that only fit after releasing
+// resources free up, mirroring allocate's gradient partition in
+// prioritizeNodes. Nodes are scored and sorted within each gradient.
+func sortNodesByGradient(ssn *framework.Session, task *api.TaskInfo, nodes []*api.NodeInfo) []*api.NodeInfo {
+	var idleFitNodes, futureFitNodes []*api.NodeInfo
+	for _, node := range nodes {
+		if task.InitResreq.LessEqual(node.Idle, api.Zero) {
+			idleFitNodes = append(idleFitNodes, node)
+		} else {
+			futureFitNodes = append(futureFitNodes, node)
+		}
+	}
+
+	sorted := make([]*api.NodeInfo, 0, len(nodes))
+	for _, gradient := range [][]*api.NodeInfo{idleFitNodes, futureFitNodes} {
+		if len(gradient) == 0 {
+			continue
+		}
+		nodeScores := util.PrioritizeNodes(task, gradient, ssn.BatchNodeOrderFn, ssn.NodeOrderMapFn, ssn.NodeOrderReduceFn)
+		sorted = append(sorted, util.SortNodes(nodeScores)...)
+	}
+	return sorted
+}
+
 func (pmpt *Action) topologyAwarePreempt(
 	ssn *framework.Session,
 	stmt *framework.Statement,
@@ -502,6 +762,10 @@ func (pmpt *Action) topologyAwarePreempt(
 	filter func(*api.TaskInfo) bool,
 	predicateNodes []*api.NodeInfo,
 ) (bool, error) {
+	if pmpt.pipelineOnFittingNode(ssn, stmt, preemptor, predicateNodes) {
+		return true, nil
+	}
+
 	// Find all preemption candidates (dry run, no side effects on stmt).
 	candidates, nodeToStatusMap, err := pmpt.findCandidates(preemptor, filter, predicateNodes, stmt)
 	if err != nil && len(candidates) == 0 {
@@ -515,7 +779,7 @@ func (pmpt *Action) topologyAwarePreempt(
 	}
 
 	// Find the best candidate.
-	bestCandidate := SelectCandidate(candidates)
+	bestCandidate := SelectCandidate(candidates, ssn, preemptor, pmpt.enableNodeOrderScoreInPreemption)
 	if bestCandidate == nil || len(bestCandidate.Name()) == 0 {
 		return false, fmt.Errorf("no candidate node for preemption")
 	}
@@ -548,7 +812,7 @@ func (pmpt *Action) findCandidates(
 		klog.V(3).Infof("No nodes are eligible to preempt task %s/%s", preemptor.Namespace, preemptor.Name)
 		return nil, nil, nil
 	}
-	klog.Infof("the predicateNodes number is %d", len(predicateNodes))
+	klog.V(3).Infof("Task <%s/%s> has %d predicate nodes for preemption", preemptor.Namespace, preemptor.Name, len(predicateNodes))
 
 	nodeToStatusMap := make(map[string]api.Status)
 
@@ -655,7 +919,14 @@ func (pmpt *Action) DryRunPreemption(
 	state := pmpt.ssn.GetCycleState(preemptor.UID)
 
 	checkNode := func(i int) {
-		nodeInfoCopy := potentialNodes[(int(offset)+i)%len(potentialNodes)].Clone()
+		node := potentialNodes[(int(offset)+i)%len(potentialNodes)]
+		if err := preemptableCapacityFits(preemptor, node, filter); err != nil {
+			statusesLock.Lock()
+			nodeStatuses[node.Name] = *api.AsStatus(err)
+			statusesLock.Unlock()
+			return
+		}
+		nodeInfoCopy := node.Clone()
 		stateCopy := state.Clone()
 
 		victims, status := SelectVictimsOnNode(ctx, stateCopy, preemptor, currentQueue, nodeInfoCopy, pmpt.ssn, filter, stmt)
@@ -683,6 +954,25 @@ func (pmpt *Action) DryRunPreemption(
 
 	workqueue.ParallelizeUntil(ctx, pmpt.topologyAwarePreemptWorkerNum, len(potentialNodes), checkNode)
 	return candidates.get(), nodeStatuses, utilerrors.NewAggregate(errs)
+}
+
+// preemptableCapacityFits is the cheap upper bound on what a dry run against
+// the node can free: the node's future idle plus the requests of every task
+// the filter admits. Preemptable plugins can only shrink that victim set, so
+// when the preemptor does not fit even this bound the dry run — which clones
+// the node, its tasks and the cycle state — cannot succeed and is skipped.
+func preemptableCapacityFits(preemptor *api.TaskInfo, node *api.NodeInfo, filter func(*api.TaskInfo) bool) error {
+	releasable := node.FutureIdle()
+	for _, task := range node.Tasks {
+		if filter == nil || filter(task) {
+			releasable.Add(task.Resreq)
+		}
+	}
+	if !preemptor.InitResreq.LessEqual(releasable, api.Zero) {
+		return fmt.Errorf("not enough preemptable resources on node %q: requested <%v>, but at most <%v> can be freed",
+			node.Name, preemptor.InitResreq, releasable)
+	}
+	return nil
 }
 
 type candidate struct {
@@ -790,6 +1080,10 @@ func SelectVictimsOnNode(
 
 	klog.V(3).Infof("allVictims: %v", allVictims)
 
+	// Sort potentialVictims by pod priority from high to low, which ensures to
+	// reprieve higher priority pods first.
+	sort.Slice(allVictims, func(i, j int) bool { return k8sutil.MoreImportantPod(allVictims[i].Pod, allVictims[j].Pod) })
+
 	victimsQueue := ssn.BuildVictimsPriorityQueue(allVictims, preemptor)
 
 	for !victimsQueue.Empty() {
@@ -847,7 +1141,7 @@ func SelectVictimsOnNode(
 			victims = append(victims, pi)
 			klog.V(3).Info("Pod is a potential preemption victim on node", "pod", klog.KObj(pi.Pod), "node", klog.KObj(nodeInfo.Node))
 		}
-		klog.Infof("reprievePod for task: %v, fits: %v", pi.Name, fits)
+		klog.V(4).Infof("reprievePod for task: %v, fits: %v", pi.Name, fits)
 		return fits, nil
 	}
 
@@ -865,7 +1159,7 @@ func SelectVictimsOnNode(
 		}
 	}
 
-	klog.Infof("victims: %v", victims)
+	klog.V(3).Infof("Task <%s/%s> victims on Node <%s>: %v", preemptor.Namespace, preemptor.Name, nodeInfo.Name, victims)
 
 	return victims, &api.Status{
 		Reason: "",
@@ -874,7 +1168,7 @@ func SelectVictimsOnNode(
 
 // SelectCandidate chooses the best-fit candidate from given <candidates> and return it.
 // NOTE: This method is exported for easier testing in default preemption.
-func SelectCandidate(candidates []*candidate) *candidate {
+func SelectCandidate(candidates []*candidate, ssn *framework.Session, preemptor *api.TaskInfo, enableNodeOrderScore bool) *candidate {
 	if len(candidates) == 0 {
 		return nil
 	}
@@ -883,7 +1177,7 @@ func SelectCandidate(candidates []*candidate) *candidate {
 	}
 
 	victimsMap := CandidatesToVictimsMap(candidates)
-	scoreFuncs := OrderedScoreFuncs(victimsMap)
+	scoreFuncs := OrderedScoreFuncs(ssn, preemptor, victimsMap, enableNodeOrderScore)
 	candidateNode := pickOneNodeForPreemption(victimsMap, scoreFuncs)
 
 	// Same as candidatesToVictimsMap, this logic is not applicable for out-of-tree
@@ -909,22 +1203,135 @@ func CandidatesToVictimsMap(candidates []*candidate) map[string][]*api.TaskInfo 
 	return m
 }
 
-// TODO: Consider exposing score functions to plugins in the future
-func OrderedScoreFuncs(nodesToVictims map[string][]*api.TaskInfo) []func(node string) int64 {
-	return nil
+// OrderedScoreFuncs returns the ordered candidate-node scoring functions.
+func OrderedScoreFuncs(
+	ssn *framework.Session,
+	preemptor *api.TaskInfo,
+	nodesToVictims map[string][]*api.TaskInfo,
+	enableNodeOrderScore bool,
+) []func(node string) int64 {
+	if !enableNodeOrderScore {
+		return nil
+	}
+
+	defaults := defaultPreemptionScoreFuncs(nodesToVictims)
+	nodeOrderScore := nodeOrderScoreFunc(ssn, preemptor, nodesToVictims)
+	return append([]func(node string) int64{defaults[0], nodeOrderScore}, defaults[1:]...)
+}
+
+// defaultPreemptionScoreFuncs returns the default ordered candidate-node
+// scoring functions.
+func defaultPreemptionScoreFuncs(nodesToVictims map[string][]*api.TaskInfo) []func(node string) int64 {
+	minHighestPriorityScoreFunc := func(node string) int64 {
+		// highestPodPriority is the highest priority among the victims on this
+		// node. Cost-aware reprieve returns them in no priority order, so scan
+		// them all rather than trust the first.
+		highestPodPriority := PodPriority(nodesToVictims[node][0].Pod)
+		for _, task := range nodesToVictims[node][1:] {
+			if priority := PodPriority(task.Pod); priority > highestPodPriority {
+				highestPodPriority = priority
+			}
+		}
+		// The smaller the highestPodPriority, the higher the score.
+		return -int64(highestPodPriority)
+	}
+	minSumPrioritiesScoreFunc := func(node string) int64 {
+		var sumPriorities int64
+		for _, task := range nodesToVictims[node] {
+			// We add MaxInt32+1 to all priorities to make all of them >= 0. This is
+			// needed so that a node with a few pods with negative priority is not
+			// picked over a node with a smaller number of pods with the same negative
+			// priority (and similar scenarios).
+			sumPriorities += int64(PodPriority(task.Pod)) + int64(math.MaxInt32+1)
+		}
+		// The smaller the sumPriorities, the higher the score.
+		return -sumPriorities
+	}
+	minNumPodsScoreFunc := func(node string) int64 {
+		// The smaller the length of pods, the higher the score.
+		return -int64(len(nodesToVictims[node]))
+	}
+	latestStartTimeScoreFunc := func(node string) int64 {
+		// Get the earliest start time of all pods on the current node.
+		earliestStartTimeOnNode := GetEarliestPodStartTime(nodesToVictims[node])
+		if earliestStartTimeOnNode == nil {
+			klog.Error(errors.New("earliestStartTime is nil for node"), "Should not reach here", "node", node)
+			return int64(math.MinInt64)
+		}
+		// The bigger the earliestStartTimeOnNode, the higher the score.
+		return earliestStartTimeOnNode.UnixNano()
+	}
+
+	return []func(string) int64{
+		// A node with a minimum highest priority victim is preferable.
+		minHighestPriorityScoreFunc,
+		// A node with the smallest sum of priorities is preferable.
+		minSumPrioritiesScoreFunc,
+		// A node with the minimum number of pods is preferable.
+		minNumPodsScoreFunc,
+		// A node with the latest start time of all highest priority victims is preferable.
+		latestStartTimeScoreFunc,
+	}
+}
+
+// nodeOrderScoreFunc returns a candidate-node score based on the scheduler's
+// node-order plugins after removing the candidate's victims.
+func nodeOrderScoreFunc(
+	ssn *framework.Session,
+	preemptor *api.TaskInfo,
+	nodesToVictims map[string][]*api.TaskInfo,
+) func(node string) int64 {
+	nodes := make([]*api.NodeInfo, 0, len(nodesToVictims))
+	for name, victims := range nodesToVictims {
+		node, found := ssn.Nodes[name]
+		if !found {
+			continue
+		}
+
+		nodeAfterEviction := node.Clone()
+		for _, victim := range victims {
+			if _, onNode := nodeAfterEviction.Tasks[api.PodKey(victim.Pod)]; !onNode {
+				klog.V(3).Infof("Victim task <%s/%s> is not on node <%s> for node-order scoring; using live node state",
+					victim.Namespace, victim.Name, name)
+				nodeAfterEviction = node
+				break
+			}
+			nodeAfterEviction.RemoveTask(victim)
+		}
+		nodes = append(nodes, nodeAfterEviction)
+	}
+
+	nodeScores := util.PrioritizeNodes(
+		preemptor,
+		nodes,
+		ssn.BatchNodeOrderFn,
+		ssn.NodeOrderMapFn,
+		ssn.NodeOrderReduceFn,
+	)
+	nodeOrderScores := make(map[string]int64, len(nodes))
+	for score, scoredNodes := range nodeScores {
+		for _, node := range scoredNodes {
+			nodeOrderScores[node.Name] = int64(math.Round(score * nodeOrderScorePrecision))
+		}
+	}
+	return func(node string) int64 {
+		score, found := nodeOrderScores[node]
+		if !found {
+			return math.MinInt64
+		}
+		return score
+	}
 }
 
 // pickOneNodeForPreemption chooses one node among the given nodes.
 // It assumes pods in each map entry are ordered by decreasing priority.
 // If the scoreFuncs is not empty, It picks a node based on score scoreFuncs returns.
-// If the scoreFuncs is empty,
-// It picks a node based on the following criteria:
-// 1. A node with minimum number of PDB violations.
-// 2. A node with minimum highest priority victim is picked.
-// 3. Ties are broken by sum of priorities of all victims.
-// 4. If there are still ties, node with the minimum number of victims is picked.
-// 5. If there are still ties, node with the latest start time of all highest priority victims is picked.
-// 6. If there are still ties, the first such node is picked (sort of randomly).
+// If the scoreFuncs is empty, it picks a node based on the following criteria:
+// 1. A node with minimum highest priority victim is picked.
+// 2. Ties are broken by sum of priorities of all victims.
+// 3. If there are still ties, node with the minimum number of victims is picked.
+// 4. If there are still ties, node with the latest start time of all highest priority victims is picked.
+// 5. If there are still ties, the first such node is picked (sort of randomly).
 // The 'minNodes1' and 'minNodes2' are being reused here to save the memory
 // allocation and garbage collection time.
 func pickOneNodeForPreemption(nodesToVictims map[string][]*api.TaskInfo, scoreFuncs []func(node string) int64) string {
@@ -938,53 +1345,7 @@ func pickOneNodeForPreemption(nodesToVictims map[string][]*api.TaskInfo, scoreFu
 	}
 
 	if len(scoreFuncs) == 0 {
-		minHighestPriorityScoreFunc := func(node string) int64 {
-			// highestPodPriority is the highest priority among the victims on this node.
-			highestPodPriority := PodPriority(nodesToVictims[node][0].Pod)
-			// The smaller the highestPodPriority, the higher the score.
-			return -int64(highestPodPriority)
-		}
-		minSumPrioritiesScoreFunc := func(node string) int64 {
-			var sumPriorities int64
-			for _, task := range nodesToVictims[node] {
-				// We add MaxInt32+1 to all priorities to make all of them >= 0. This is
-				// needed so that a node with a few pods with negative priority is not
-				// picked over a node with a smaller number of pods with the same negative
-				// priority (and similar scenarios).
-				sumPriorities += int64(PodPriority(task.Pod)) + int64(math.MaxInt32+1)
-			}
-			// The smaller the sumPriorities, the higher the score.
-			return -sumPriorities
-		}
-		minNumPodsScoreFunc := func(node string) int64 {
-			// The smaller the length of pods, the higher the score.
-			return -int64(len(nodesToVictims[node]))
-		}
-		latestStartTimeScoreFunc := func(node string) int64 {
-			// Get the earliest start time of all pods on the current node.
-			earliestStartTimeOnNode := GetEarliestPodStartTime(nodesToVictims[node])
-			if earliestStartTimeOnNode == nil {
-				klog.Error(errors.New("earliestStartTime is nil for node"), "Should not reach here", "node", node)
-				return int64(math.MinInt64)
-			}
-			// The bigger the earliestStartTimeOnNode, the higher the score.
-			return earliestStartTimeOnNode.UnixNano()
-		}
-
-		// Each scoreFunc scores the nodes according to specific rules and keeps the name of the node
-		// with the highest score. If and only if the scoreFunc has more than one node with the highest
-		// score, we will execute the other scoreFunc in order of precedence.
-		scoreFuncs = []func(string) int64{
-			// A node with a minimum highest priority victim is preferable.
-			minHighestPriorityScoreFunc,
-			// A node with the smallest sum of priorities is preferable.
-			minSumPrioritiesScoreFunc,
-			// A node with the minimum number of pods is preferable.
-			minNumPodsScoreFunc,
-			// A node with the latest start time of all highest priority victims is preferable.
-			latestStartTimeScoreFunc,
-			// If there are still ties, then the first Node in the list is selected.
-		}
+		scoreFuncs = defaultPreemptionScoreFuncs(nodesToVictims)
 	}
 
 	for _, f := range scoreFuncs {
