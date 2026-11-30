@@ -121,6 +121,14 @@ type PredicatesPlugin struct {
 	ScoreOrder          []string
 	PredicateCache      *predicateCache
 	Handle              fwk.Handle
+
+	reserved map[api.TaskID]reservedTask
+}
+
+type reservedTask struct {
+	task     *api.TaskInfo
+	nodeName string
+	state    *k8sframework.CycleState
 }
 
 // New return predicate plugin
@@ -149,6 +157,11 @@ func New(arguments framework.Arguments) framework.Plugin {
 	arguments.GetBool(&predicate.podTopologySpreadEnable, PodTopologySpreadEnable)
 	arguments.GetBool(&predicate.volumeBindingEnable, VolumeBindingEnable)
 	arguments.GetBool(&predicate.cacheEnable, CachePredicate)
+	// The argument can turn DRA predicates off; it cannot turn them on
+	// while the DynamicResourceAllocation feature gate is disabled.
+	arguments.GetBool(&predicate.dynamicResourceAllocationEnable, DynamicResourceAllocationEnable)
+	predicate.dynamicResourceAllocationEnable = predicate.dynamicResourceAllocationEnable &&
+		utilFeature.DefaultFeatureGate.Enabled(features.DynamicResourceAllocation)
 
 	features := feature.Features{
 		EnableStorageCapacityScoring:                 utilFeature.DefaultFeatureGate.Enabled(features.StorageCapacityScoring),
@@ -201,6 +214,7 @@ func (pp *PredicatesPlugin) OnSessionOpen(ssn *framework.Session) {
 		k8s.WithSharedCSIManager(nodevolumelimits.NewCSIManager(ssn.InformerFactory().Storage().V1().CSINodes().Lister())),
 		k8s.WithClientSet(ssn.KubeClient()),
 		k8s.WithInformerFactory(ssn.InformerFactory()),
+		k8s.WithEventRecorder(ssn.EventRecorder()),
 	)
 	pp.Handle = handle
 
@@ -818,10 +832,16 @@ func (pp *PredicatesPlugin) onAllocate(ssn *framework.Session, event *framework.
 		return
 	}
 	if !event.Restore {
-		// run reserve plugins
-		pp.runReservePlugins(ssn, event)
-		if event.Err != nil {
-			return
+		// A pipelined task is not binding in this session and holds no cluster
+		// resources yet (its victims' claims may still own the node's devices);
+		// skipping Reserve avoids both failing on victim-held devices and
+		// leaking inFlightAllocations across sessions.
+		if event.Task.Status != api.Pipelined {
+			// run reserve plugins
+			pp.runReservePlugins(ssn, event)
+			if event.Err != nil {
+				return
+			}
 		}
 		//predicate gpu sharing
 		for _, val := range api.RegisteredDevices {
@@ -856,13 +876,25 @@ func (pp *PredicatesPlugin) onAllocate(ssn *framework.Session, event *framework.
 
 func (pp *PredicatesPlugin) runReservePlugins(ssn *framework.Session, event *framework.Event) {
 	state := ssn.GetCycleState(event.Task.UID)
+	nodeName := event.Task.NodeName
+	if nodeName == "" {
+		nodeName = event.Task.Pod.Spec.NodeName
+	}
+	if pp.reserved == nil {
+		pp.reserved = make(map[api.TaskID]reservedTask)
+	}
 
 	for _, name := range pp.ReserveOrder {
 		plugin, exists := pp.ReservePlugins[name]
 		if !exists {
 			continue
 		}
-		status := plugin.Reserve(context.TODO(), state, event.Task.Pod, event.Task.Pod.Spec.NodeName)
+		pp.reserved[event.Task.UID] = reservedTask{
+			task:     event.Task,
+			nodeName: nodeName,
+			state:    state,
+		}
+		status := plugin.Reserve(context.TODO(), state, event.Task.Pod, nodeName)
 		if !status.IsSuccess() {
 			klog.Errorf("Reserve plugin %s failed for pod %s/%s: %v", name, event.Task.Namespace, event.Task.Name, status.AsError())
 			event.Err = status.AsError()
@@ -872,8 +904,12 @@ func (pp *PredicatesPlugin) runReservePlugins(ssn *framework.Session, event *fra
 }
 
 func (pp *PredicatesPlugin) runUnReservePlugins(ssn *framework.Session, event *framework.Event) {
-	state := ssn.GetCycleState(event.Task.UID)
-	pp.runUnreservePluginsWithState(context.TODO(), state, event.Task.Pod, event.Task.Pod.Spec.NodeName)
+	r, ok := pp.reserved[event.Task.UID]
+	if !ok {
+		return
+	}
+	delete(pp.reserved, event.Task.UID)
+	pp.runUnreservePluginsWithState(context.TODO(), r.state, r.task.Pod, r.nodeName)
 }
 
 func (pp *PredicatesPlugin) runUnreservePluginsWithState(ctx context.Context, state *k8sframework.CycleState, pod *v1.Pod, nodeName string) {
@@ -984,7 +1020,22 @@ func handleSkipPrePredicatePlugin(status *fwk.Status, state *k8sframework.CycleS
 	return fmt.Errorf("plugin %s pre-predicates failed %s", pluginName, status.Message())
 }
 
-func (pp *PredicatesPlugin) OnSessionClose(ssn *framework.Session) {}
+func (pp *PredicatesPlugin) OnSessionClose(ssn *framework.Session) {
+	// Release Reserve-plugin state (such as DRA inFlightAllocations and
+	// VolumeBinding assumed claims) for any task reserved in this session that
+	// was not dispatched to bind (e.g. a pipelined gang whose allocate statement
+	// was neither committed nor discarded). Tasks in api.Binding are owned by
+	// the bind goroutine (PreBind / PreBindRollBack).
+	for uid, r := range pp.reserved {
+		delete(pp.reserved, uid)
+		if r.task.Status == api.Binding {
+			continue
+		}
+		klog.V(4).Infof("predicates, unreserving uncommitted task %s/%s on node %s at session close (status=%s)",
+			r.task.Namespace, r.task.Name, r.nodeName, r.task.Status)
+		pp.runUnreservePluginsWithState(context.TODO(), r.state, r.task.Pod, r.nodeName)
+	}
+}
 
 // ResetVolumeBindingPluginForTest resets the volumeBindingPluginInstance and volumeBindingPluginOnce for testing purposes only.
 // This function is necessary because volumeBindingPluginInstance is a global variable initialized with sync.Once,

@@ -20,11 +20,13 @@ import (
 	"context"
 
 	v1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/events"
+	"k8s.io/client-go/tools/record"
 	"k8s.io/klog/v2"
 	fwk "k8s.io/kube-scheduler/framework"
 	"k8s.io/kubernetes/pkg/scheduler/apis/config"
@@ -42,6 +44,7 @@ type Framework struct {
 	informerFactory  informers.SharedInformerFactory
 	sharedDRAManager fwk.SharedDRAManager
 	sharedCSIManager fwk.CSIManager
+	eventRecorder    record.EventRecorder
 }
 
 var _ fwk.Handle = &Framework{}
@@ -73,6 +76,14 @@ func WithSnapshotSharedLister(snapshot *Snapshot) Option {
 func WithClientSet(clientSet kubernetes.Interface) Option {
 	return func(o *Framework) {
 		o.kubeClient = clientSet
+	}
+}
+
+// WithEventRecorder sets the recorder that plugins write events with, such as
+// the DRA plugin's PreBind while it waits for device binding conditions.
+func WithEventRecorder(recorder record.EventRecorder) Option {
+	return func(o *Framework) {
+		o.eventRecorder = recorder
 	}
 }
 
@@ -132,9 +143,29 @@ func (f *Framework) VolumeBinder() volumebinding.SchedulerVolumeBinder {
 	panic("not implemented")
 }
 
-// EventRecorder was introduced in k8s v1.19.6 and to be implemented
+// EventRecorder returns the recorder set with WithEventRecorder, adapted to
+// the events API the kube-scheduler plugins write with. Without one, events
+// are dropped: plugins call it without a nil check.
 func (f *Framework) EventRecorder() events.EventRecorderLogger {
-	return nil
+	return eventRecorderAdapter{recorder: f.eventRecorder}
+}
+
+// eventRecorderAdapter writes events of the events API through a core/v1
+// recorder, as the scheduler cache's recorder is. The action and the related
+// object have no place in a core/v1 event and are dropped.
+type eventRecorderAdapter struct {
+	recorder record.EventRecorder
+}
+
+func (a eventRecorderAdapter) Eventf(regarding, _ runtime.Object, eventtype, reason, _, note string, args ...interface{}) {
+	if a.recorder == nil {
+		return
+	}
+	a.recorder.Eventf(regarding, eventtype, reason, note, args...)
+}
+
+func (a eventRecorderAdapter) WithLogger(klog.Logger) events.EventRecorderLogger {
+	return a
 }
 
 func (f *Framework) AddNominatedPod(logger klog.Logger, pod fwk.PodInfo, nominatingInfo *fwk.NominatingInfo) {

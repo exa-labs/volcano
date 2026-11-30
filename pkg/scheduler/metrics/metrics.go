@@ -240,6 +240,34 @@ func InitKubeSchedulerRelatedMetrics() {
 			Help:           "Number of running goroutines split by the work they do such as binding.",
 			StabilityLevel: metrics.ALPHA,
 		}, []string{"operation"})
+	// The DRA plugin counts the claims it creates for extended resources
+	// (KEP-5004) in PreBind; left nil, that PreBind panics.
+	k8smetrics.ResourceClaimCreatesTotal = metrics.NewCounterVec(
+		&metrics.CounterOpts{
+			Subsystem:      VolcanoSubSystemName,
+			Name:           "resourceclaim_creates_total",
+			Help:           "Number of ResourceClaims creation requests within scheduler",
+			StabilityLevel: metrics.ALPHA,
+		}, []string{"status"})
+	// The DRA plugin's PreBind records these when an allocated device has
+	// binding conditions (DRADeviceBindingConditions, beta and on by default
+	// since 1.36), for an explicit claim as for any other; left nil, that
+	// PreBind panics.
+	k8smetrics.DRABindingConditionsAllocationsTotal = metrics.NewCounterVec(
+		&metrics.CounterOpts{
+			Subsystem:      VolcanoSubSystemName,
+			Name:           "dra_bindingconditions_allocations_total",
+			Help:           "Number of allocations using devices with BindingConditions, counted per driver per scheduling attempt",
+			StabilityLevel: metrics.ALPHA,
+		}, []string{"profile", "driver", "status"})
+	k8smetrics.DRABindingConditionsPreBindDuration = metrics.NewHistogramVec(
+		&metrics.HistogramOpts{
+			Subsystem:      VolcanoSubSystemName,
+			Name:           "dra_bindingconditions_wait_duration_seconds",
+			Help:           "Time in seconds spent waiting for BindingConditions to be satisfied during PreBind.",
+			Buckets:        metrics.ExponentialBuckets(0.1, 2, 14),
+			StabilityLevel: metrics.ALPHA,
+		}, []string{"profile", "driver", "status"})
 }
 
 // UpdatePluginDuration updates latency for every plugin

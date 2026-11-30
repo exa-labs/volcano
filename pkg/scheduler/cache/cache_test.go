@@ -658,14 +658,55 @@ func TestSnapshotJobPriorityInheritance(t *testing.T) {
 
 type mockPreBinder struct {
 	preBindFn func(context.Context, *BindContext) error
+	// preBinds and rollBacks count the calls.
+	preBinds, rollBacks int
 }
 
 func (m *mockPreBinder) PreBind(ctx context.Context, bindCtx *BindContext) error {
+	m.preBinds++
 	return m.preBindFn(ctx, bindCtx)
 }
 
 func (m *mockPreBinder) PreBindRollBack(ctx context.Context, bindCtx *BindContext) {
-	// do nothing
+	m.rollBacks++
+}
+
+// TestExecutePreBindRollsBackThePreBinderThatFailed checks that a failed
+// PreBind rolls back every pre-binder whose PreBind ran, the failing one
+// included: a pre-binder can fail after reserving or writing part of what
+// it binds (the DRA plugin, with one of a pod's claims written and the
+// next one's write refused), and its rollback is the only way that is
+// released.
+func TestExecutePreBindRollsBackThePreBinderThatFailed(t *testing.T) {
+	pod := buildPod("test-ns", "test-pod", "expect-node", v1.PodPending, nil, nil, nil)
+	for _, binders := range []int{1, 2, 3} {
+		t.Run(fmt.Sprintf("%d pre-binders", binders), func(t *testing.T) {
+			sc := NewCustomMockSchedulerCache("mock-scheduler", nil, nil, nil, nil, nil)
+			defer ShutdownMockSchedulerCache(sc)
+			failed := &mockPreBinder{preBindFn: func(context.Context, *BindContext) error { return fmt.Errorf("prebind failed") }}
+			all := []*mockPreBinder{failed}
+			sc.RegisterBinder("failed", failed)
+			for i := 1; i < binders; i++ {
+				succeeded := &mockPreBinder{preBindFn: func(context.Context, *BindContext) error { return nil }}
+				all = append(all, succeeded)
+				sc.RegisterBinder(fmt.Sprintf("succeeded-%d", i), succeeded)
+			}
+
+			err := sc.executePreBind(context.Background(), &BindContext{TaskInfo: api.NewTaskInfo(pod)}, sc.binderRegistry.getRegisteredPreBinders())
+			if err == nil {
+				t.Fatal("executePreBind: want the failed pre-binder's error, got nil")
+			}
+			if failed.preBinds != 1 || failed.rollBacks != 1 {
+				t.Errorf("failed pre-binder: want 1 PreBind and 1 rollback, got %d and %d", failed.preBinds, failed.rollBacks)
+			}
+			// The pre-binders run in map order: those after the failed one never ran.
+			for i, binder := range all[1:] {
+				if binder.rollBacks != binder.preBinds {
+					t.Errorf("succeeded pre-binder %d: ran PreBind %d times, rolled back %d", i+1, binder.preBinds, binder.rollBacks)
+				}
+			}
+		})
+	}
 }
 
 func TestNewDefaultAndRootQueue(t *testing.T) {

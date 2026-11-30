@@ -379,6 +379,9 @@ func (s *Statement) unallocate(task *api.TaskInfo) error {
 		}
 	}
 	task.NodeName = ""
+	if task.Pod != nil {
+		task.Pod.Spec.NodeName = ""
+	}
 	task.JobAllocatedHyperNode = ""
 
 	return nil

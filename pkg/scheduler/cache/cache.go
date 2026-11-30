@@ -918,6 +918,10 @@ func (sc *SchedulerCache) addEventHandler() {
 		resourceClaimInformer := informerFactory.Resource().V1().ResourceClaims().Informer()
 		sc.registerHintEventHandler(handlers, "resourceClaim", resourceClaimInformer, fwk.ResourceClaim)
 		sc.resourceClaimCache = assumecache.NewAssumeCache(logger, resourceClaimInformer, "ResourceClaim", "", nil)
+		// The assume cache fills from an informer handler of its own; the
+		// registration it hands out syncs once that handler has seen every
+		// claim, so the first Snapshot knows what each pod holds.
+		handlers["resourceClaimCache"] = sc.resourceClaimCache.AddEventHandler(cache.ResourceEventHandlerFuncs{})
 		resourceSliceInformer := informerFactory.Resource().V1().ResourceSlices().Informer()
 		sc.registerHintEventHandler(handlers, "resourceSlice", resourceSliceInformer, fwk.ResourceSlice)
 		deviceClassInformer := informerFactory.Resource().V1().DeviceClasses().Informer()
@@ -936,6 +940,9 @@ func (sc *SchedulerCache) addEventHandler() {
 		resourceSliceTracker, err := resourceslicetracker.StartTracker(ctx, resourceSliceTrackerOpts)
 		if err != nil {
 			klog.V(3).Infof("couldn't start resource slice tracker: %v", err)
+		} else {
+			// With DeviceTaintRules the tracker patches slices from handlers of its own.
+			handlers["resourceSliceTracker"] = resourceSliceTracker
 		}
 		sc.sharedDRAManager = dynamicresources.NewDRAManager(ctx, sc.resourceClaimCache, resourceSliceTracker, informerFactory)
 	}
@@ -1560,7 +1567,10 @@ func (sc *SchedulerCache) executePreBind(ctx context.Context, bindContext *BindC
 
 		start := time.Now()
 		if err := preBinder.PreBind(ctx, bindContext); err != nil {
-			// If PreBind fails, rollback the executed PreBinders
+			// If PreBind fails, roll back the PreBinder that failed, which
+			// may have reserved or written part of what it binds (the DRA
+			// plugin's claims), then the PreBinders executed before it.
+			preBinder.PreBindRollBack(ctx, bindContext)
 			for i := len(executedPreBinders) - 1; i >= 0; i-- {
 				if executedPreBinders[i] != nil {
 					executedPreBinders[i].PreBindRollBack(ctx, bindContext)
