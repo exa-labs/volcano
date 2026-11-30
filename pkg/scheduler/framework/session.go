@@ -968,6 +968,11 @@ func (ssn *Session) KubeClient() kubernetes.Interface {
 	return ssn.kubeClient
 }
 
+// EventRecorder returns the recorder the session writes events with.
+func (ssn *Session) EventRecorder() record.EventRecorder {
+	return ssn.recorder
+}
+
 // SchGateManager returns the scheduler gate manager.
 // Returns nil when SchedulingGatesQueueAdmission feature gate is disabled.
 func (ssn *Session) SchGateManager() *gate.SchGateManager {

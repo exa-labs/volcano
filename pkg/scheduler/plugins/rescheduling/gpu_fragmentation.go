@@ -28,6 +28,7 @@ import (
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/uuid"
 	"k8s.io/klog/v2"
 
 	"volcano.sh/volcano/pkg/scheduler/api"
@@ -270,11 +271,19 @@ func (d gpuFragmentationDrain) destinations() []string {
 
 // probeTask builds an unbound copy of a running task so session predicates
 // evaluate it against candidate destinations rather than its current node.
+//
+// The copy is a new pod, as the task's successor will be, so it gets a UID
+// of its own. With the running pod's UID, the DRA plugin would find the
+// pod's own extended resource claim (KEP-5004), which it matches by owner
+// UID, and reject every node as for a claim left from a failed bind; and the
+// probe's cycle state would replace the running task's, which the session
+// keys by task UID. Callers key their probes by the running task's UID.
 func probeTask(task *api.TaskInfo) *api.TaskInfo {
 	if task.Pod == nil {
 		return nil
 	}
 	pod := task.Pod.DeepCopy()
+	pod.UID = uuid.NewUUID()
 	pod.Spec.NodeName = ""
 	pod.Status = v1.PodStatus{}
 	return api.NewTaskInfo(pod)

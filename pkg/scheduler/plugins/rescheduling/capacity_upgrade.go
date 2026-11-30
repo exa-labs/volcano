@@ -32,6 +32,7 @@ import (
 
 	"volcano.sh/volcano/pkg/scheduler/api"
 	"volcano.sh/volcano/pkg/scheduler/plugins/capacitycost"
+	"volcano.sh/volcano/pkg/scheduler/plugins/predicates"
 )
 
 // CapacityUpgradeStrategy moves running GPU work from expensive capacity to
@@ -273,6 +274,13 @@ type capacityUpgradePredicate func(task *api.TaskInfo, node *api.NodeInfo, gang 
 // fresh, unbound copy of itself through the session's PrePredicate and
 // Predicate chains, with the probe marked so the hold predicates let it
 // through (the ledger accounts for holds).
+//
+// Resource fit is the caller's: the planner counts idle GPUs and the pods it
+// would displace, the demand guard the victims preempt would evict. A
+// device-plugin node passes the predicates whatever its GPUs hold, so a DRA
+// node short only of devices (KEP-5004) passes too, rather than failing for
+// devices that the displaced pods or the victims hold. Predicate plugins
+// after predicates in the tier order are then not consulted for that node.
 func sessionPredicate() capacityUpgradePredicate {
 	probes := make(map[types.UID]*api.TaskInfo)
 	preFailed := make(map[types.UID]error)
@@ -307,7 +315,10 @@ func sessionPredicate() capacityUpgradePredicate {
 			}
 			probes[uid] = probe
 		}
-		return Session.PredicateFn(probe, node)
+		if err := Session.PredicateFn(probe, node); err != nil && !predicates.IsDRAExtendedResourceShortage(err) {
+			return err
+		}
+		return nil
 	}
 }
 
@@ -838,7 +849,9 @@ func displaceablePods(node *api.NodeInfo, running map[types.UID]*api.TaskInfo, c
 	}
 	pods := make([]*api.TaskInfo, 0)
 	for _, task := range node.Tasks {
-		if task.Pod == nil || !conf.displaces(task.Priority) || taskGpu(task, gpu) <= 0 || conf.shielded(task.Pod) {
+		// A pod whose GPUs are all DRA devices a taint keeps every
+		// extended resource request off frees nothing.
+		if task.Pod == nil || !conf.displaces(task.Priority) || releasableGpu(node, task, gpu) <= 0 || conf.shielded(task.Pod) {
 			continue
 		}
 		uid := task.Pod.UID
@@ -855,7 +868,7 @@ func displaceablePods(node *api.NodeInfo, running map[types.UID]*api.TaskInfo, c
 		if pods[i].Priority != pods[j].Priority {
 			return pods[i].Priority < pods[j].Priority
 		}
-		if gi, gj := taskGpu(pods[i], gpu), taskGpu(pods[j], gpu); gi != gj {
+		if gi, gj := releasableGpu(node, pods[i], gpu), releasableGpu(node, pods[j], gpu); gi != gj {
 			return gi < gj
 		}
 		return pods[i].Name < pods[j].Name
@@ -1008,14 +1021,14 @@ func (t *upgradeTarget) makeRoom(need *api.Resource, gpu v1.ResourceName) (displ
 				continue
 			}
 			pick = i
-			if taskGpu(pod, gpu) >= shortfall {
+			if releasableGpu(t.node, pod, gpu) >= shortfall {
 				break
 			}
 		}
 		if pick < 0 {
 			pick = 0
 		}
-		idle.Add(rest[pick].Resreq)
+		idle.Add(t.node.Releasable(rest[pick]))
 		displaced = append(displaced, rest[pick])
 		rest = append(rest[:pick], rest[pick+1:]...)
 	}
@@ -1029,7 +1042,7 @@ func (t *upgradeTarget) costPerGpu(pod *api.TaskInfo, shortfall float64, gpu v1.
 	if shortfall <= 0 {
 		return t.cost(pod)
 	}
-	covered := math.Min(taskGpu(pod, gpu), shortfall)
+	covered := math.Min(releasableGpu(t.node, pod, gpu), shortfall)
 	if covered <= 0 {
 		return math.Inf(1)
 	}
@@ -1056,7 +1069,7 @@ func simulateUpgradeInZone(
 		idle := ledger.idle[node.Name].Clone()
 		for _, member := range cand.members {
 			if member.NodeName == node.Name {
-				idle.Add(member.Resreq)
+				idle.Add(node.Releasable(member))
 			}
 		}
 		queue := make([]*api.TaskInfo, 0, len(ledger.displaceable[node.Name]))
@@ -1102,7 +1115,7 @@ func simulateUpgradeInZone(
 					}
 				}
 				for _, pod := range displaced {
-					target.idle.Add(pod.Resreq)
+					target.idle.Add(target.node.Releasable(pod))
 				}
 				target.queue = rest
 				target.displaced = append(target.displaced, displaced...)

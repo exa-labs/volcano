@@ -152,7 +152,7 @@ func (d *upgradeDemand) fits(preemptor *api.TaskInfo, node *api.NodeInfo) bool {
 	}
 	if d.victims != nil {
 		for _, victim := range d.victims(preemptor, preemptees) {
-			room.Add(victim.Resreq)
+			room.Add(node.Releasable(victim))
 		}
 	}
 	if !preemptor.InitResreq.LessEqual(room, api.Zero) {

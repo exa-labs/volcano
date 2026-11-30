@@ -24,6 +24,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/time/rate"
@@ -213,6 +214,15 @@ type SchedulerCache struct {
 	resourceSyncTimeout time.Duration
 	// resourceClaimCache is a cache for ResourceClaims, used for DRA
 	resourceClaimCache *assumecache.AssumeCache
+	// resourceSliceTracker is the ResourceSlice cache behind sharedDRAManager,
+	// nil when it could not start.
+	resourceSliceTracker *resourceslicetracker.Tracker
+
+	// draExtendedResourceEnabled turns on the accounting of extended resources
+	// that nodes serve through DRA (KEP-5004); see SetDRAExtendedResourceEnabled.
+	draExtendedResourceEnabled atomic.Bool
+	// draExtendedResourceState is what that accounting keeps between snapshots.
+	draExtendedResourceState *draExtendedResourceState
 }
 
 type multiSchedulerInfo struct {
@@ -943,8 +953,12 @@ func (sc *SchedulerCache) addEventHandler() {
 		} else {
 			// With DeviceTaintRules the tracker patches slices from handlers of its own.
 			handlers["resourceSliceTracker"] = resourceSliceTracker
+			sc.resourceSliceTracker = resourceSliceTracker
 		}
 		sc.sharedDRAManager = dynamicresources.NewDRAManager(ctx, sc.resourceClaimCache, resourceSliceTracker, informerFactory)
+		if registration := registerExtendedResourceCache(sc.sharedDRAManager, informerFactory); registration != nil {
+			handlers["extendedResourceCache"] = registration
+		}
 	}
 	sc.registeredHandlers = handlers
 }
@@ -1654,6 +1668,7 @@ func (sc *SchedulerCache) Snapshot() *schedulingapi.ClusterInfo {
 
 	copy(snapshot.NodeList, sc.NodeList)
 	snapshot.NodesInShard = sc.InUseNodesInShard.Clone()
+	sc.refreshDRAExtendedResources()
 	for _, value := range sc.Nodes {
 		value.RefreshNumaSchedulerInfoByCrd()
 	}

@@ -1023,7 +1023,7 @@ func preemptableCapacityFits(preemptor *api.TaskInfo, node *api.NodeInfo, filter
 	releasable := node.FutureIdle()
 	for _, task := range node.Tasks {
 		if filter == nil || filter(task) {
-			releasable.Add(task.Resreq)
+			releasable.Add(node.Releasable(task))
 		}
 	}
 	if !preemptor.InitResreq.LessEqual(releasable, api.Zero) {

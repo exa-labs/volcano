@@ -418,6 +418,15 @@ func taskGpu(task *api.TaskInfo, gpu v1.ResourceName) float64 {
 	return taskGpuNeed(task, gpu).Get(gpu)
 }
 
+// releasableGpu is the GPU quantity the node gets back once the task leaves
+// it: the task's GPUs less the DRA devices it holds that a taint keeps every
+// extended resource request off (NodeInfo.Releasable). On a node whose GPUs a
+// device plugin reports, it is taskGpu.
+func releasableGpu(node *api.NodeInfo, task *api.TaskInfo, gpu v1.ResourceName) float64 {
+	unusable := task.Resreq.Get(gpu) - node.Releasable(task).Get(gpu)
+	return max(taskGpu(task, gpu)-unusable, 0)
+}
+
 // isProbe reports whether the task is one of the planner's fit probes.
 func isProbe(task *api.TaskInfo) bool {
 	return task.Pod != nil && task.Pod.Annotations[capacityUpgradeProbeAnnotation] == "true"
@@ -804,19 +813,20 @@ func placedStatus(status api.TaskStatus) bool {
 // everything held on it.
 func targetsIdle(idx *capacityUpgradeIndex, move *capacityUpgradeMove, nodes map[string]*api.NodeInfo, movers []*api.TaskInfo, gpu v1.ResourceName) bool {
 	for _, name := range move.hold.Nodes {
-		if nodes[name].Idle.Get(gpu)+moversGpu(movers, name, gpu) < idx.outstanding(name) {
+		if nodes[name].Idle.Get(gpu)+moversGpu(movers, nodes[name], gpu) < idx.outstanding(name) {
 			return false
 		}
 	}
 	return true
 }
 
-// moversGpu is the GPU quantity the movers occupy on the named node.
-func moversGpu(movers []*api.TaskInfo, node string, gpu v1.ResourceName) float64 {
+// moversGpu is the GPU quantity the movers give back on the node once they
+// leave it.
+func moversGpu(movers []*api.TaskInfo, node *api.NodeInfo, gpu v1.ResourceName) float64 {
 	total := 0.0
 	for _, mover := range movers {
-		if mover.NodeName == node {
-			total += taskGpu(mover, gpu)
+		if mover.NodeName == node.Name {
+			total += releasableGpu(node, mover, gpu)
 		}
 	}
 	return total
@@ -843,7 +853,7 @@ func displacedToEvict(
 	evict := make([]*api.TaskInfo, 0)
 	for _, name := range move.hold.Nodes {
 		node := nodes[name]
-		short := idx.outstanding(name) - node.FutureIdle().Get(gpu) - moversGpu(movers, name, gpu)
+		short := idx.outstanding(name) - node.FutureIdle().Get(gpu) - moversGpu(movers, node, gpu)
 		if short <= 0 {
 			continue
 		}
@@ -873,7 +883,7 @@ func displacedToEvict(
 				break
 			}
 			evict = append(evict, task)
-			short -= taskGpu(task, gpu)
+			short -= releasableGpu(node, task, gpu)
 		}
 	}
 	return evict

@@ -88,6 +88,11 @@ type NodeInfo struct {
 	// Resource Oversubscription feature: the Oversubscription Resource reported in annotation
 	OversubscriptionResource *Resource
 
+	// DRAExtendedResources holds the extended resources the node serves through
+	// DRA (KEP-5004). Allocatable, Capacity, Idle and Used include them. nil
+	// unless the predicates plugin enables DRA extended resources.
+	DRAExtendedResources DRAExtendedResources
+
 	// ImageStates holds the entry of an image if and only if this image is on the node. The entry can be used for
 	// checking an image's existence and advanced usage (e.g., image locality scheduling policy) based on the image
 	// state information.
@@ -218,6 +223,10 @@ func (ni *NodeInfo) RefreshNumaSchedulerInfoByCrd() {
 // Clone used to clone nodeInfo Object
 func (ni *NodeInfo) Clone() *NodeInfo {
 	res := NewNodeInfo(ni.Node)
+	if ni.DRAExtendedResources != nil && ni.Node != nil {
+		res.DRAExtendedResources = ni.DRAExtendedResources.Clone()
+		res.addDRAExtendedResources()
+	}
 
 	for _, p := range ni.Tasks {
 		res.AddTask(p)
@@ -424,16 +433,19 @@ func (ni *NodeInfo) setNode(node *v1.Node) {
 	ni.Pipelined = EmptyResource()
 	ni.Idle = NewResource(node.Status.Allocatable).Add(ni.OversubscriptionResource)
 	ni.Used = EmptyResource()
+	ni.addDRAExtendedResources()
 
 	for _, ti := range ni.Tasks {
 		switch ti.Status {
 		case Releasing:
+			ni.addDRAUnusableHeld(ni.draUnusableHeld(ti))
 			ni.allocateIdleResource(ti)
-			ni.Releasing.Add(ti.Resreq)
+			ni.Releasing.Add(ni.Releasable(ti))
 			ni.Used.Add(ti.Resreq)
 		case Pipelined:
 			ni.Pipelined.Add(ti.Resreq)
 		default:
+			ni.addDRAUnusableHeld(ni.draUnusableHeld(ti))
 			ni.allocateIdleResource(ti)
 			ni.Used.Add(ti.Resreq)
 			ni.addResource(ti.Pod)
@@ -473,22 +485,29 @@ func (ni *NodeInfo) AddTask(task *TaskInfo) error {
 	ti := task.Clone()
 
 	if ni.Node != nil {
+		// Unusable DRA devices the task holds come and go with it; a
+		// pipelined task holds none yet.
+		held := ni.draUnusableHeld(ti)
 		switch ti.Status {
 		case Releasing:
+			ni.addDRAUnusableHeld(held)
 			ni.allocateIdleResource(ti)
-			ni.Releasing.Add(ti.Resreq)
+			ni.Releasing.Add(ni.Releasable(ti))
 			ni.Used.Add(ti.Resreq)
 		case Pipelined:
 			ni.Pipelined.Add(ti.Resreq)
 		case Binding:
+			ni.addDRAUnusableHeld(held)
 			// When task in Binding status, it will bind to node, we should double-check whether idle resources are enough to put task before bind to apiserver.
 			if ok, resNames := ti.Resreq.LessEqualWithResourcesName(ni.Idle, Zero); !ok {
+				ni.subDRAUnusableHeld(held)
 				return fmt.Errorf("node %s resources %v are not enough to put task <%s/%s>, idle: %s, req: %s", ni.Name, resNames, ti.Namespace, ti.Name, ni.Idle.String(), ti.Resreq.String())
 			}
 			ni.allocateIdleResource(ti)
 			ni.Used.Add(ti.Resreq)
 			ni.addResource(ti.Pod)
 		default:
+			ni.addDRAUnusableHeld(held)
 			ni.allocateIdleResource(ti)
 			ni.Used.Add(ti.Resreq)
 			ni.addResource(ti.Pod)
@@ -515,16 +534,19 @@ func (ni *NodeInfo) RemoveTask(ti *TaskInfo) {
 	}
 
 	if ni.Node != nil {
+		held := ni.draUnusableHeld(task)
 		switch task.Status {
 		case Releasing:
-			ni.Releasing.Sub(task.Resreq)
+			ni.Releasing.Sub(ni.Releasable(task))
 			ni.Idle.Add(task.Resreq)
 			ni.Used.Sub(task.Resreq)
+			ni.subDRAUnusableHeld(held)
 		case Pipelined:
 			ni.Pipelined.Sub(task.Resreq)
 		default:
 			ni.Idle.Add(task.Resreq)
 			ni.Used.Sub(task.Resreq)
+			ni.subDRAUnusableHeld(held)
 			ni.subResource(ti.Pod)
 		}
 	}

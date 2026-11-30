@@ -611,6 +611,9 @@ func TestProbeTaskUnbindsPod(t *testing.T) {
 	if pod.Spec.NodeName != "source" {
 		t.Fatalf("original pod mutated")
 	}
+	if probe.Pod.UID == "" || probe.Pod.UID == pod.UID || probe.UID == task.UID {
+		t.Fatalf("probe shares the pod's identity: pod %q, probe pod %q, probe task %q", pod.UID, probe.Pod.UID, probe.UID)
+	}
 }
 
 func TestPlanComparesFullnessAsFractionAcrossNodeSizes(t *testing.T) {
