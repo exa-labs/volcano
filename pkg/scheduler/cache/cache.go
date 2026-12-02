@@ -184,6 +184,9 @@ type SchedulerCache struct {
 
 	// sharedDRAManager is used in DRA plugin, contains resourceClaimTracker, resourceSliceLister and deviceClassLister
 	sharedDRAManager k8sframework.SharedDRAManager
+	// draCachesSynced report whether the caches sharedDRAManager reads have
+	// handled every object their informers listed, see draCacheSyncs.
+	draCachesSynced []cache.InformerSynced
 
 	shardUpdateCoordinator *ShardUpdateCoordinator
 }
@@ -813,6 +816,7 @@ func (sc *SchedulerCache) addEventHandler() {
 			klog.V(3).Infof("couldn't start resource slice tracker: %v", err)
 		}
 		sc.sharedDRAManager = dynamicresources.NewDRAManager(ctx, resourceClaimCache, resourceSliceTracker, informerFactory)
+		sc.draCachesSynced = draCacheSyncs(resourceClaimCache, resourceSliceTracker)
 	}
 }
 
@@ -850,6 +854,26 @@ func (sc *SchedulerCache) Run(stopCh <-chan struct{}) {
 func (sc *SchedulerCache) WaitForCacheSync(stopCh <-chan struct{}) {
 	sc.informerFactory.WaitForCacheSync(stopCh)
 	sc.vcInformerFactory.WaitForCacheSync(stopCh)
+	if len(sc.draCachesSynced) > 0 {
+		cache.WaitForCacheSync(stopCh, sc.draCachesSynced...)
+	}
+}
+
+// draCacheSyncs returns what reports whether the DRA manager's caches have
+// handled every object their informers listed. The claim assume cache and,
+// with device taints, the ResourceSlice tracker fill from informer event
+// handlers of their own, which can still be handling the initial list once
+// the informers report synced. A first snapshot taken before then misses
+// claims, and with them the devices those claims hold, which the DRA plugin
+// could then allocate again.
+func draCacheSyncs(claimCache *assumecache.AssumeCache, sliceTracker *resourceslicetracker.Tracker) []cache.InformerSynced {
+	// The registration the assume cache hands out is that of its own
+	// informer handler.
+	syncs := []cache.InformerSynced{claimCache.AddEventHandler(cache.ResourceEventHandlerFuncs{}).HasSynced}
+	if sliceTracker != nil {
+		syncs = append(syncs, sliceTracker.HasSynced)
+	}
+	return syncs
 }
 
 // findJobAndTask returns job and the task info
@@ -1361,7 +1385,11 @@ func (sc *SchedulerCache) executePreBind(ctx context.Context, bindContext *BindC
 		}
 
 		if err := preBinder.PreBind(ctx, bindContext); err != nil {
-			// If PreBind fails, rollback the executed PreBinders
+			// If PreBind fails, roll back the PreBinder that failed, which
+			// may have written part of what it binds (the DRA plugin's
+			// claims) and holds the task's reservation, then the PreBinders
+			// executed before it.
+			preBinder.PreBindRollBack(ctx, bindContext)
 			for i := len(executedPreBinders) - 1; i >= 0; i-- {
 				if executedPreBinders[i] != nil {
 					executedPreBinders[i].PreBindRollBack(ctx, bindContext)

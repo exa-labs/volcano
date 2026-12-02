@@ -111,6 +111,19 @@ type PredicatesPlugin struct {
 	ScoreWeights        map[string]int // Weight for each score plugin
 	PredicateCache      *predicateCache
 	Handle              k8sframework.Handle
+
+	// reserved holds the tasks this session ran the Reserve plugins for and
+	// has not unreserved yet.
+	reserved map[api.TaskID]reservedTask
+}
+
+// reservedTask is what the Reserve plugins ran with for a task, which
+// Unreserve must be given again: the node and cycle state of the Reserve,
+// not whatever the task holds when it is unreserved.
+type reservedTask struct {
+	task     *api.TaskInfo
+	nodeName string
+	state    *k8sframework.CycleState
 }
 
 // New return predicate plugin
@@ -218,8 +231,17 @@ func (pp *PredicatesPlugin) OnSessionOpen(ssn *framework.Session) {
 				klog.Errorf("Failed to get node %s info from cache", nodeName)
 				return
 			}
-			// run reserve plugins
-			pp.runReservePlugins(ssn, event)
+			// Reserve only a task the session places to bind. A pipelined task
+			// waits for resources others still hold, such as the devices of
+			// the pods it evicts, and is not bound in this session. A task
+			// put back on its node when an eviction is discarded already
+			// holds what it uses.
+			if event.Task.Status == api.Allocated {
+				pp.runReservePlugins(ssn, event)
+				if event.Err != nil {
+					return
+				}
+			}
 			//predicate gpu sharing
 			for _, val := range api.RegisteredDevices {
 				if devices, ok := nodeInfo.Others[val].(api.Devices); ok {
@@ -693,24 +715,51 @@ func (pp *PredicatesPlugin) BatchNodeOrder(task *api.TaskInfo, nodes []fwk.NodeI
 	return nodeScores, nil
 }
 
+// runReservePlugins runs the Reserve plugins for the task on the node it was
+// allocated to and records the reservation until runUnReservePlugins or
+// OnSessionClose releases it. If a plugin fails, every Reserve plugin is
+// unreserved at once, as kube-scheduler does: the plugins that reserved
+// before it and the failed one may each hold part of the reservation.
 func (pp *PredicatesPlugin) runReservePlugins(ssn *framework.Session, event *framework.Event) {
-	state := ssn.GetCycleState(event.Task.UID)
+	r := reservedTask{
+		task:     event.Task,
+		nodeName: event.Task.NodeName,
+		state:    ssn.GetCycleState(event.Task.UID),
+	}
+	if pp.reserved == nil {
+		pp.reserved = make(map[api.TaskID]reservedTask)
+	}
+	pp.reserved[event.Task.UID] = r
 
 	for name, plugin := range pp.ReservePlugins {
-		status := plugin.Reserve(context.TODO(), state, event.Task.Pod, event.Task.Pod.Spec.NodeName)
+		status := plugin.Reserve(context.TODO(), r.state, r.task.Pod, r.nodeName)
 		if !status.IsSuccess() {
 			klog.Errorf("Reserve plugin %s failed for pod %s/%s: %v", name, event.Task.Namespace, event.Task.Name, status.AsError())
 			event.Err = status.AsError()
+			pp.unreserve(event.Task.UID)
 			return
 		}
 	}
 }
 
+// runUnReservePlugins releases the task's reservation, if the session holds
+// one for it.
 func (pp *PredicatesPlugin) runUnReservePlugins(ssn *framework.Session, event *framework.Event) {
-	state := ssn.GetCycleState(event.Task.UID)
+	pp.unreserve(event.Task.UID)
+}
 
+// unreserve runs every Reserve plugin's Unreserve with the node and cycle
+// state the task was reserved with, and forgets the reservation. A task
+// without one, such as a pipelined task or a running pod being evicted, is
+// left alone.
+func (pp *PredicatesPlugin) unreserve(uid api.TaskID) {
+	r, found := pp.reserved[uid]
+	if !found {
+		return
+	}
+	delete(pp.reserved, uid)
 	for _, plugin := range pp.ReservePlugins {
-		plugin.Unreserve(context.TODO(), state, event.Task.Pod, event.Task.Pod.Spec.NodeName)
+		plugin.Unreserve(context.TODO(), r.state, r.task.Pod, r.nodeName)
 	}
 }
 
@@ -799,7 +848,25 @@ func handleSkipPrePredicatePlugin(status *fwk.Status, state *k8sframework.CycleS
 	return nil
 }
 
-func (pp *PredicatesPlugin) OnSessionClose(ssn *framework.Session) {}
+// OnSessionClose releases the reservations of the tasks the session did not
+// dispatch to bind. Allocate leaves the statement of a job that is only
+// pipelined, or not ready, neither committed nor discarded, and
+// Session.Allocate dispatches a task only once its job is ready. What their
+// Reserve plugins hold outlives the session (the DRA plugin's in-flight
+// claim allocations live in the scheduler cache), and would keep every
+// later session from scheduling the pods. A task in Binding belongs to the
+// bind flow, which unreserves it through PreBindRollBack if it fails.
+func (pp *PredicatesPlugin) OnSessionClose(ssn *framework.Session) {
+	for uid, r := range pp.reserved {
+		if r.task.Status == api.Binding {
+			delete(pp.reserved, uid)
+			continue
+		}
+		klog.V(4).Infof("predicates, unreserving task %s/%s on node %s it was not dispatched to bind (status %s)",
+			r.task.Namespace, r.task.Name, r.nodeName, r.task.Status)
+		pp.unreserve(uid)
+	}
+}
 
 // ResetVolumeBindingPluginForTest resets the volumeBindingPluginInstance and volumeBindingPluginOnce for testing purposes only.
 // This function is necessary because volumeBindingPluginInstance is a global variable initialized with sync.Once,
