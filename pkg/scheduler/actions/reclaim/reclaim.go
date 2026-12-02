@@ -23,10 +23,13 @@ limitations under the License.
 package reclaim
 
 import (
+	"time"
+
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/klog/v2"
 
 	"volcano.sh/volcano/pkg/scheduler/api"
+	"volcano.sh/volcano/pkg/scheduler/api/evictioncost"
 	"volcano.sh/volcano/pkg/scheduler/conf"
 	"volcano.sh/volcano/pkg/scheduler/framework"
 	"volcano.sh/volcano/pkg/scheduler/metrics"
@@ -35,6 +38,12 @@ import (
 
 type Action struct {
 	enablePredicateErrorCache bool
+
+	// evictionCost orders victims of equal priority by the work their
+	// eviction throws away (see evictioncost); book prices them for one
+	// Execute.
+	evictionCost evictioncost.Mode
+	book         *evictioncost.Book
 }
 
 func New() *Action {
@@ -52,6 +61,13 @@ func (ra *Action) Initialize() {}
 func (ra *Action) parseArguments(ssn *framework.Session) {
 	arguments := framework.GetArgOfActionFromConf(ssn.Configurations, ra.Name())
 	arguments.GetBool(&ra.enablePredicateErrorCache, conf.EnablePredicateErrCacheKey)
+	ra.evictionCost = evictioncost.ModeOf(arguments[evictioncost.ModeKey])
+	gpu := string(evictioncost.GPUResource)
+	arguments.GetString(&gpu, evictioncost.GPUResourceKey)
+	defaults := evictioncost.DefaultDefaults()
+	arguments.GetFloat64(&defaults.StartupSeconds, evictioncost.StartupSecondsKey)
+	arguments.GetFloat64(&defaults.TerminationSeconds, evictioncost.TerminationSecondsKey)
+	ra.book = evictioncost.NewBook(ssn.Jobs, v1.ResourceName(gpu), defaults, time.Now())
 }
 
 func (ra *Action) Execute(ssn *framework.Session) {
@@ -162,10 +178,13 @@ func (ra *Action) Execute(ssn *framework.Session) {
 
 			if ssn.JobPipelined(job) {
 				hasEvictions := stmt.HasEvictions()
+				// Commit clears the statement's operations; read them first.
+				evicted := stmt.EvictedTasks()
 				stmt.Commit()
 				if hasEvictions {
 					metrics.RegisterEvictionTransaction(ra.Name())
 				}
+				metrics.RegisterEvictions(ra.Name(), "normal", len(evicted), ra.book.GangCosts(evicted))
 			} else {
 				stmt.Discard()
 			}
@@ -180,7 +199,24 @@ func (ra *Action) Execute(ssn *framework.Session) {
 func (ra *Action) reclaimForTask(ssn *framework.Session, stmt *framework.Statement, task *api.TaskInfo, job *api.JobInfo) {
 	totalNodes := ssn.FilterOutUnschedulableAndUnresolvableNodesForTask(task)
 	predicateHelper := util.NewPredicateHelper()
-	predicateNodes, _ := predicateHelper.PredicateNodes(task, totalNodes, ssn.PredicateForPreemptAction, ra.enablePredicateErrorCache, ssn.NodesInShard)
+	predicateNodes, fitErrors := predicateHelper.PredicateNodes(task, totalNodes, ssn.PredicateForPreemptAction, ra.enablePredicateErrorCache, ssn.NodesInShard)
+
+	// When predicate filtering returns no candidates the cluster is effectively
+	// fully utilised — exactly when reclaim is most needed. Fall back to the
+	// resource-constrained subset of totalNodes (i.e. exclude nodes newly marked
+	// UnschedulableAndUnresolvable by predicate plugins, e.g. nodeSelector or
+	// affinity mismatches discovered at predicate time) so victim selection can
+	// still run. Structurally incompatible nodes are skipped because reclaim
+	// can never make them schedulable for this task.
+	if len(predicateNodes) == 0 && fitErrors != nil {
+		unresolvable := fitErrors.GetUnschedulableAndUnresolvableNodes()
+		for _, n := range totalNodes {
+			if _, skip := unresolvable[n.Name]; !skip {
+				predicateNodes = append(predicateNodes, n)
+			}
+		}
+	}
+
 	predicateNodesByShard := util.GetPredicatedNodeByShard(predicateNodes, ssn.NodesInShard)
 	var predicateNodesByShardFlattened []*api.NodeInfo
 	for _, nodes := range predicateNodesByShard {
@@ -217,12 +253,17 @@ func (ra *Action) reclaimForTask(ssn *framework.Session, stmt *framework.Stateme
 			continue
 		}
 
-		victimsQueue := ssn.BuildVictimsPriorityQueue(victims, task)
+		var cost func(*api.TaskInfo) float64
+		if ra.evictionCost == evictioncost.ModeOn {
+			cost = ra.book.Cost
+		}
+		victimsQueue := ssn.BuildVictimsPriorityQueueByCost(victims, task, cost)
 		resreq := task.InitResreq.Clone()
 		reclaimed := api.EmptyResource()
 
 		availableResources := n.FutureIdle()
 		reclaimerFits := reclaimerFitsOnNode(ssn, task, n, resreq, availableResources)
+		idleBefore := availableResources.Clone()
 
 		// Use a per-node statement so that evictions are isolated to this node.
 		// Only merge into the caller's stmt if Pipeline succeeds; otherwise discard
@@ -238,7 +279,7 @@ func (ra *Action) reclaimForTask(ssn *framework.Session, stmt *framework.Stateme
 				reclaimee.Namespace, reclaimee.Name, task.Namespace, task.Name)
 			nodeStmt.Evict(reclaimee, "reclaim")
 			reclaimed.Add(reclaimee.Resreq)
-			availableResources.Add(reclaimee.Resreq)
+			availableResources.Add(n.Releasable(reclaimee))
 			evictionOccurred = true
 			reclaimerFits = reclaimerFitsOnNode(ssn, task, n, resreq, availableResources)
 		}
@@ -248,6 +289,15 @@ func (ra *Action) reclaimForTask(ssn *framework.Session, stmt *framework.Stateme
 		if !reclaimerFits {
 			nodeStmt.Discard()
 			continue
+		}
+
+		if ra.evictionCost == evictioncost.ModeShadow {
+			shadow := ra.book.Shadow(
+				ssn.VictimsInOrder(victims, task, nil),
+				ssn.VictimsInOrder(victims, task, ra.book.Cost),
+				resreq, idleBefore)
+			metrics.RegisterEvictionCostShadow(ra.Name(), shadow.Differs(), shadow.Baseline.GPUSeconds, shadow.CostAware.GPUSeconds)
+			ra.book.LogShadow(ra.Name(), "normal", task, shadow)
 		}
 
 		if err := nodeStmt.Pipeline(task, n.Name, evictionOccurred); err != nil {

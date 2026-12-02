@@ -22,6 +22,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	v1 "k8s.io/api/core/v1"
+	k8sschedulingv1 "k8s.io/api/scheduling/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	schedulingv1 "volcano.sh/apis/pkg/apis/scheduling/v1beta1"
@@ -39,8 +40,11 @@ func TestBuildVictimsPriorityQueueJobTieBreaksWithTaskOrder(t *testing.T) {
 	highPri, lowPri := int32(100), int32(1)
 	queueQ1 := util.BuildQueue("q1", 1, nil)
 	nodeN1 := util.BuildNode("n1", api.BuildResourceList("10", "10Gi", []api.ScalarResource{{Name: "pods", Value: "20"}}...), nil)
-	pgHigh := util.BuildPodGroup("pg-high", "ns1", "q1", 1, nil, schedulingv1.PodGroupRunning)
-	pgLow := util.BuildPodGroup("pg-low", "ns1", "q1", 1, nil, schedulingv1.PodGroupRunning)
+	// Both PodGroups name the same priority class so their jobs tie on
+	// priority; without one, a job takes its highest pod priority.
+	samePri := util.BuildPriorityClass("same-priority", 10)
+	pgHigh := util.BuildPodGroupWithPrio("pg-high", "ns1", "q1", 1, nil, schedulingv1.PodGroupRunning, samePri.Name)
+	pgLow := util.BuildPodGroupWithPrio("pg-low", "ns1", "q1", 1, nil, schedulingv1.PodGroupRunning, samePri.Name)
 	pgHigh.CreationTimestamp = metav1.NewTime(time.Unix(20, 0))
 	pgLow.CreationTimestamp = metav1.NewTime(time.Unix(10, 0))
 	pgPreemptor := util.BuildPodGroup("pg-preemptor", "ns1", "q1", 1, nil, schedulingv1.PodGroupPending)
@@ -69,9 +73,10 @@ func TestBuildVictimsPriorityQueueJobTieBreaksWithTaskOrder(t *testing.T) {
 
 	baseTestStruct := func() uthelper.TestCommonStruct {
 		return uthelper.TestCommonStruct{
-			Plugins: plugins,
-			Queues:  []*schedulingv1.Queue{queueQ1.DeepCopy()},
-			Nodes:   []*v1.Node{nodeN1.DeepCopy()},
+			Plugins:  plugins,
+			Queues:   []*schedulingv1.Queue{queueQ1.DeepCopy()},
+			Nodes:    []*v1.Node{nodeN1.DeepCopy()},
+			PriClass: []*k8sschedulingv1.PriorityClass{samePri},
 			PodGroups: []*schedulingv1.PodGroup{
 				pgHigh.DeepCopy(),
 				pgLow.DeepCopy(),

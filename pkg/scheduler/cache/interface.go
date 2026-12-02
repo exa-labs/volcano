@@ -105,6 +105,10 @@ type Cache interface {
 	//OnSessionOpen is called before session open
 	OnSessionOpen()
 
+	// SetDRAExtendedResourceEnabled turns on, or off, the accounting of extended
+	// resources that nodes serve through DRA (KEP-5004) in later snapshots.
+	SetDRAExtendedResourceEnabled(enabled bool)
+
 	//OnSessionClose is called after session close
 	OnSessionClose()
 }

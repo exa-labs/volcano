@@ -21,6 +21,7 @@ import (
 	"math"
 	"os"
 	"strconv"
+	"time"
 
 	schedulingv1 "k8s.io/api/scheduling/v1"
 	"k8s.io/apimachinery/pkg/util/sets"
@@ -154,6 +155,9 @@ func newMockSchedulerCache(schedulerName string) *SchedulerCache {
 		NodeList:       []string{},
 		binderRegistry: NewBinderRegistry(),
 		resyncPeriod:   0,
+		// Run waits for the event handlers to sync, as the scheduler does by
+		// default, so a test's first Session sees every object it created.
+		resourceSyncTimeout: 30 * time.Second,
 	}
 	if options.ServerOpts != nil && len(options.ServerOpts.NodeSelector) > 0 {
 		msc.updateNodeSelectors(options.ServerOpts.NodeSelector)
@@ -204,5 +208,6 @@ func (sc *SchedulerCache) initMockInformers() {
 			klog.V(3).Infof("couldn't start resource slice tracker: %v", err)
 		}
 		sc.sharedDRAManager = dynamicresources.NewDRAManager(ctx, resourceClaimCache, resourceSliceTracker, informerFactory)
+		registerExtendedResourceCache(sc.sharedDRAManager, informerFactory)
 	}
 }

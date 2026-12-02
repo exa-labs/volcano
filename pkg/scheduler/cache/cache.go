@@ -24,6 +24,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/time/rate"
@@ -213,6 +214,15 @@ type SchedulerCache struct {
 	resourceSyncTimeout time.Duration
 	// resourceClaimCache is a cache for ResourceClaims, used for DRA
 	resourceClaimCache *assumecache.AssumeCache
+	// resourceSliceTracker is the ResourceSlice cache behind sharedDRAManager,
+	// nil when it could not start.
+	resourceSliceTracker *resourceslicetracker.Tracker
+
+	// draExtendedResourceEnabled turns on the accounting of extended resources
+	// that nodes serve through DRA (KEP-5004); see SetDRAExtendedResourceEnabled.
+	draExtendedResourceEnabled atomic.Bool
+	// draExtendedResourceState is what that accounting keeps between snapshots.
+	draExtendedResourceState *draExtendedResourceState
 }
 
 type multiSchedulerInfo struct {
@@ -918,6 +928,10 @@ func (sc *SchedulerCache) addEventHandler() {
 		resourceClaimInformer := informerFactory.Resource().V1().ResourceClaims().Informer()
 		sc.registerHintEventHandler(handlers, "resourceClaim", resourceClaimInformer, fwk.ResourceClaim)
 		sc.resourceClaimCache = assumecache.NewAssumeCache(logger, resourceClaimInformer, "ResourceClaim", "", nil)
+		// The assume cache fills from an informer handler of its own; the
+		// registration it hands out syncs once that handler has seen every
+		// claim, so the first Snapshot knows what each pod holds.
+		handlers["resourceClaimCache"] = sc.resourceClaimCache.AddEventHandler(cache.ResourceEventHandlerFuncs{})
 		resourceSliceInformer := informerFactory.Resource().V1().ResourceSlices().Informer()
 		sc.registerHintEventHandler(handlers, "resourceSlice", resourceSliceInformer, fwk.ResourceSlice)
 		deviceClassInformer := informerFactory.Resource().V1().DeviceClasses().Informer()
@@ -936,8 +950,15 @@ func (sc *SchedulerCache) addEventHandler() {
 		resourceSliceTracker, err := resourceslicetracker.StartTracker(ctx, resourceSliceTrackerOpts)
 		if err != nil {
 			klog.V(3).Infof("couldn't start resource slice tracker: %v", err)
+		} else {
+			// With DeviceTaintRules the tracker patches slices from handlers of its own.
+			handlers["resourceSliceTracker"] = resourceSliceTracker
+			sc.resourceSliceTracker = resourceSliceTracker
 		}
 		sc.sharedDRAManager = dynamicresources.NewDRAManager(ctx, sc.resourceClaimCache, resourceSliceTracker, informerFactory)
+		if registration := registerExtendedResourceCache(sc.sharedDRAManager, informerFactory); registration != nil {
+			handlers["extendedResourceCache"] = registration
+		}
 	}
 	sc.registeredHandlers = handlers
 }
@@ -1560,7 +1581,10 @@ func (sc *SchedulerCache) executePreBind(ctx context.Context, bindContext *BindC
 
 		start := time.Now()
 		if err := preBinder.PreBind(ctx, bindContext); err != nil {
-			// If PreBind fails, rollback the executed PreBinders
+			// If PreBind fails, roll back the PreBinder that failed, which
+			// may have reserved or written part of what it binds (the DRA
+			// plugin's claims), then the PreBinders executed before it.
+			preBinder.PreBindRollBack(ctx, bindContext)
 			for i := len(executedPreBinders) - 1; i >= 0; i-- {
 				if executedPreBinders[i] != nil {
 					executedPreBinders[i].PreBindRollBack(ctx, bindContext)
@@ -1644,6 +1668,7 @@ func (sc *SchedulerCache) Snapshot() *schedulingapi.ClusterInfo {
 
 	copy(snapshot.NodeList, sc.NodeList)
 	snapshot.NodesInShard = sc.InUseNodesInShard.Clone()
+	sc.refreshDRAExtendedResources()
 	for _, value := range sc.Nodes {
 		value.RefreshNumaSchedulerInfoByCrd()
 	}
@@ -1689,6 +1714,24 @@ func (sc *SchedulerCache) Snapshot() *schedulingapi.ClusterInfo {
 			priName := value.PodGroup.Spec.PriorityClassName
 			if priorityClass, found := sc.PriorityClasses[priName]; found {
 				value.Priority = priorityClass.Value
+			} else if priName == "" && len(value.Tasks) > 0 {
+				// PodGroup has no priorityClassName — inherit the highest
+				// priority from the member pods so that inter-job preemption
+				// decisions respect pod-level PriorityClass settings.
+				//
+				// Seed from the first task rather than sc.defaultPriority (0)
+				// so jobs whose tasks use a negative PriorityClass (e.g. a
+				// "low-priority" class with value -1) still get a distinct
+				// inherited priority. Seeding at 0 would make max(0, -1) = 0
+				// and max(0, -2) = 0, collapsing distinct negative classes
+				// into the default and defeating preemption between them.
+				first := true
+				for _, task := range value.Tasks {
+					if first || task.Priority > value.Priority {
+						value.Priority = task.Priority
+						first = false
+					}
+				}
 			}
 
 			klog.V(4).Infof("The priority of job <%s/%s> is <%s/%d>",

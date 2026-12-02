@@ -278,6 +278,66 @@ func BuildDeviceClass(name string, selectors []resourcev1.DeviceSelector, config
 	return dc
 }
 
+// BuildExtendedResourceDeviceClass builds a DeviceClass that selects the devices of driver and
+// serves them under the extended resource name extendedResourceName.
+func BuildExtendedResourceDeviceClass(name, driver, extendedResourceName string) *resourcev1.DeviceClass {
+	dc := BuildDeviceClass(name, []resourcev1.DeviceSelector{{
+		CEL: &resourcev1.CELDeviceSelector{Expression: fmt.Sprintf("device.driver == '%s'", driver)},
+	}}, nil)
+	dc.Spec.ExtendedResourceName = &extendedResourceName
+	return dc
+}
+
+// BuildGPUResourceSlice builds a ResourceSlice publishing count devices named gpu-0 to
+// gpu-<count-1> of driver on nodeName, in a pool named after the node.
+func BuildGPUResourceSlice(nodeName, driver string, count int) *resourcev1.ResourceSlice {
+	devices := make([]resourcev1.Device, 0, count)
+	for i := 0; i < count; i++ {
+		devices = append(devices, BuildDevice(fmt.Sprintf("gpu-%d", i), nil, nil))
+	}
+	return BuildResourceSlice(nodeName+"-"+driver, driver, nodeName,
+		resourcev1.ResourcePool{Name: nodeName, Generation: 1, ResourceSliceCount: 1}, devices)
+}
+
+// BuildAllocatedResourceClaim builds a ResourceClaim of deviceClassName that is already
+// allocated the named devices of the pool named after nodeName. The test classes share
+// their name with the driver they select, so deviceClassName also names the driver.
+func BuildAllocatedResourceClaim(namespace, name, deviceClassName, nodeName string, devices ...string) *resourcev1.ResourceClaim {
+	count := int64(len(devices))
+	claim := BuildResourceClaim(namespace, name,
+		[]resourcev1.DeviceRequest{BuildDeviceRequest("gpu", deviceClassName, nil, nil, &count)}, nil, nil)
+	claim.UID = types.UID(namespace + "-" + name)
+	results := make([]resourcev1.DeviceRequestAllocationResult, 0, len(devices))
+	for _, device := range devices {
+		results = append(results, resourcev1.DeviceRequestAllocationResult{
+			Request: "gpu",
+			Driver:  deviceClassName,
+			Pool:    nodeName,
+			Device:  device,
+		})
+	}
+	claim.Status.Allocation = &resourcev1.AllocationResult{
+		Devices: resourcev1.DeviceAllocationResult{Results: results},
+	}
+	return claim
+}
+
+// BuildExtendedResourceClaim builds the claim the scheduler creates for a pod that
+// requests an extended resource served by DRA, allocated the named devices.
+func BuildExtendedResourceClaim(pod *v1.Pod, deviceClassName, nodeName string, devices ...string) *resourcev1.ResourceClaim {
+	claim := BuildAllocatedResourceClaim(pod.Namespace, pod.Name+"-extended-resources", deviceClassName, nodeName, devices...)
+	claim.Annotations = map[string]string{resourcev1.ExtendedResourceClaimAnnotation: "true"}
+	claim.OwnerReferences = []metav1.OwnerReference{{
+		APIVersion: "v1",
+		Kind:       "Pod",
+		Name:       pod.Name,
+		UID:        pod.UID,
+		Controller: func() *bool { b := true; return &b }(),
+	}}
+	claim.Status.ReservedFor = []resourcev1.ResourceClaimConsumerReference{{Resource: "pods", Name: pod.Name, UID: pod.UID}}
+	return claim
+}
+
 func BuildDevice(name string, attributes map[resourcev1.QualifiedName]resourcev1.DeviceAttribute,
 	capacity map[resourcev1.QualifiedName]resourcev1.DeviceCapacity) resourcev1.Device {
 	return resourcev1.Device{

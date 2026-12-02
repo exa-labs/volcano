@@ -321,7 +321,9 @@ func ValidateVictims(preemptor *api.TaskInfo, node *api.NodeInfo, victims []*api
 	// When the following rounds of victims are empty, it is still allowed to schedule small tasks (CPU: 2)
 	futureIdle := node.FutureIdle()
 	for _, victim := range victims {
-		futureIdle.Add(victim.Resreq)
+		// What the node gets back, which leaves out DRA devices a taint
+		// keeps every extended resource request off.
+		futureIdle.Add(node.Releasable(victim))
 	}
 	// Every resource of the preemptor needs to be less or equal than corresponding
 	// idle resource after preemption.

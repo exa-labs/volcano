@@ -45,6 +45,7 @@ import (
 	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/tainttoleration"
 	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/volumebinding"
 	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/volumezone"
+	schedutil "k8s.io/kubernetes/pkg/scheduler/util"
 
 	"volcano.sh/volcano/pkg/scheduler/api"
 	"volcano.sh/volcano/pkg/scheduler/cache"
@@ -85,7 +86,13 @@ const (
 	VolumeBindingEnable = "predicate.VolumeBindingEnable"
 
 	// DynamicResourceAllocationEnable is the key for enabling Dynamic Resource Allocation Predicates in scheduler configmap
-	DynamicResourceAllocationEnable = "predicate.DynamicResourceAllocationEnable"
+	DynamicResourceAllocationEnable = framework.DynamicResourceAllocationEnableArg
+
+	// DRAExtendedResourceEnable is the key for scheduling pods that request extended
+	// resources (such as nvidia.com/gpu) onto nodes that serve them through DRA
+	// (KEP-5004). Off by default. It needs Dynamic Resource Allocation predicates and
+	// the DynamicResourceAllocation and DRAExtendedResource feature gates.
+	DRAExtendedResourceEnable = framework.DRAExtendedResourceEnableArg
 
 	// CachePredicate control cache predicate feature
 	CachePredicate = "predicate.CacheEnable"
@@ -121,6 +128,14 @@ type PredicatesPlugin struct {
 	ScoreOrder          []string
 	PredicateCache      *predicateCache
 	Handle              fwk.Handle
+
+	reserved map[api.TaskID]reservedTask
+}
+
+type reservedTask struct {
+	task     *api.TaskInfo
+	nodeName string
+	state    *k8sframework.CycleState
 }
 
 // New return predicate plugin
@@ -149,6 +164,17 @@ func New(arguments framework.Arguments) framework.Plugin {
 	arguments.GetBool(&predicate.podTopologySpreadEnable, PodTopologySpreadEnable)
 	arguments.GetBool(&predicate.volumeBindingEnable, VolumeBindingEnable)
 	arguments.GetBool(&predicate.cacheEnable, CachePredicate)
+	// The argument can turn DRA predicates off; it cannot turn them on
+	// while the DynamicResourceAllocation feature gate is disabled.
+	arguments.GetBool(&predicate.dynamicResourceAllocationEnable, DynamicResourceAllocationEnable)
+	predicate.dynamicResourceAllocationEnable = predicate.dynamicResourceAllocationEnable &&
+		utilFeature.DefaultFeatureGate.Enabled(features.DynamicResourceAllocation)
+	// Extended resources served through DRA need the DRA predicates and both gates;
+	// framework.DRAExtendedResourceEnabled reads the same conditions for the session.
+	arguments.GetBool(&predicate.draExtendedResourceEnable, DRAExtendedResourceEnable)
+	predicate.draExtendedResourceEnable = predicate.draExtendedResourceEnable &&
+		predicate.dynamicResourceAllocationEnable &&
+		utilFeature.DefaultFeatureGate.Enabled(features.DRAExtendedResource)
 
 	features := feature.Features{
 		EnableStorageCapacityScoring:                 utilFeature.DefaultFeatureGate.Enabled(features.StorageCapacityScoring),
@@ -158,14 +184,17 @@ func New(arguments framework.Arguments) framework.Plugin {
 		EnableDRAAdminAccess:                         utilFeature.DefaultFeatureGate.Enabled(features.DRAAdminAccess),
 		EnableDynamicResourceAllocation:              utilFeature.DefaultFeatureGate.Enabled(features.DynamicResourceAllocation),
 		EnableVolumeAttributesClass:                  utilFeature.DefaultFeatureGate.Enabled(features.VolumeAttributesClass),
-		EnableDRAExtendedResource:                    utilFeature.DefaultFeatureGate.Enabled(features.DRAExtendedResource),
-		EnableDRAPrioritizedList:                     utilFeature.DefaultFeatureGate.Enabled(features.DRAPrioritizedList),
-		EnableDRAConsumableCapacity:                  utilFeature.DefaultFeatureGate.Enabled(features.DRAConsumableCapacity),
-		EnableDRADeviceTaints:                        utilFeature.DefaultFeatureGate.Enabled(features.DRADeviceTaints),
-		EnableDRASchedulerFilterTimeout:              utilFeature.DefaultFeatureGate.Enabled(features.DRASchedulerFilterTimeout),
-		EnableDRAResourceClaimDeviceStatus:           utilFeature.DefaultFeatureGate.Enabled(features.DRAResourceClaimDeviceStatus),
-		EnableDRADeviceBindingConditions:             utilFeature.DefaultFeatureGate.Enabled(features.DRADeviceBindingConditions),
-		EnableDRAPartitionableDevices:                utilFeature.DefaultFeatureGate.Enabled(features.DRAPartitionableDevices),
+		// The DRA plugin's extended resource path follows the argument, not the
+		// feature gate alone, which is on by default: with the argument off, the
+		// plugin skips plain extended resource pods as it did before.
+		EnableDRAExtendedResource:          predicate.draExtendedResourceEnable,
+		EnableDRAPrioritizedList:           utilFeature.DefaultFeatureGate.Enabled(features.DRAPrioritizedList),
+		EnableDRAConsumableCapacity:        utilFeature.DefaultFeatureGate.Enabled(features.DRAConsumableCapacity),
+		EnableDRADeviceTaints:              utilFeature.DefaultFeatureGate.Enabled(features.DRADeviceTaints),
+		EnableDRASchedulerFilterTimeout:    utilFeature.DefaultFeatureGate.Enabled(features.DRASchedulerFilterTimeout),
+		EnableDRAResourceClaimDeviceStatus: utilFeature.DefaultFeatureGate.Enabled(features.DRAResourceClaimDeviceStatus),
+		EnableDRADeviceBindingConditions:   utilFeature.DefaultFeatureGate.Enabled(features.DRADeviceBindingConditions),
+		EnableDRAPartitionableDevices:      utilFeature.DefaultFeatureGate.Enabled(features.DRAPartitionableDevices),
 	}
 	return &PredicatesPlugin{pluginArguments: arguments, enabledPredicates: predicate, features: features}
 }
@@ -185,11 +214,25 @@ type predicateEnable struct {
 	cacheEnable                     bool
 	volumeBindingEnable             bool
 	dynamicResourceAllocationEnable bool
+	draExtendedResourceEnable       bool
 }
 
 // bind context extension information of predicates
 type BindContextExtension struct {
 	State *k8sframework.CycleState
+}
+
+// preBindStateKey keys the decision a task's scheduling cycle latched in its
+// cycle state: whether binding it must run the PreBind plugins, and undo
+// their reservations on failure.
+const preBindStateKey fwk.StateKey = "volcano.sh/predicates-prebind"
+
+type preBindState struct {
+	needed bool
+}
+
+func (s *preBindState) Clone() fwk.StateData {
+	return s
 }
 
 func (pp *PredicatesPlugin) OnSessionOpen(ssn *framework.Session) {
@@ -201,6 +244,7 @@ func (pp *PredicatesPlugin) OnSessionOpen(ssn *framework.Session) {
 		k8s.WithSharedCSIManager(nodevolumelimits.NewCSIManager(ssn.InformerFactory().Storage().V1().CSINodes().Lister())),
 		k8s.WithClientSet(ssn.KubeClient()),
 		k8s.WithInformerFactory(ssn.InformerFactory()),
+		k8s.WithEventRecorder(ssn.EventRecorder()),
 	)
 	pp.Handle = handle
 
@@ -433,7 +477,25 @@ func (pp *PredicatesPlugin) PrePredicate(task *api.TaskInfo, state *k8sframework
 		return fmt.Errorf("pod has a restartable init container and the SidecarContainers feature is disabled")
 	}
 
-	// Run all PreFilter plugins
+	if deleted, err := pp.deleteStaleDRAExtendedResourceClaim(task); err != nil || deleted {
+		// The DRA plugin rejects every node until its informer drops the
+		// claim; the pod is scheduled anew in a later session.
+		reason := "deleted the extended resource claim left from an earlier attempt"
+		if err != nil {
+			reason = fmt.Sprintf("cannot delete the extended resource claim left from an earlier attempt: %v", err)
+		}
+		return &api.PrePredicateError{Plugin: dynamicresources.Name, Reason: reason}
+	}
+
+	// Run all PreFilter plugins. Whether binding the task must run the
+	// PreBind plugins is latched in the cycle state: whether any of them
+	// took part in this cycle, having run PreFilter without skipping. That
+	// is the decision their own cycle state reflects, made as they resolved
+	// the pod's claims and the DeviceClass mappings of its extended
+	// resources. The bind follows it, never a fresh look at a mapping that
+	// may have changed since the devices were reserved.
+	state.Delete(preBindStateKey)
+	preBind := false
 	for _, name := range pp.PreFilterOrder {
 		plugin, exists := pp.PreFilterPlugins[name]
 		if !exists {
@@ -443,9 +505,26 @@ func (pp *PredicatesPlugin) PrePredicate(task *api.TaskInfo, state *k8sframework
 		if err := handleSkipPrePredicatePlugin(status, state, task, name); err != nil {
 			return err
 		}
+		if _, ok := pp.PreBindPlugins[name]; ok && !status.IsSkip() {
+			preBind = true
+		}
 	}
+	state.Write(preBindStateKey, &preBindState{needed: preBind})
 
 	return nil
+}
+
+// preBindNeeded reads the decision the task's scheduling cycle latched. A
+// cycle state without one has run no PrePredicate, so nothing was reserved
+// through it; the pod's own resources then decide, and a PreBind plugin
+// that finds no state of its own fails the bind.
+func (pp *PredicatesPlugin) preBindNeeded(state *k8sframework.CycleState, task *api.TaskInfo) bool {
+	if state != nil {
+		if latched, err := state.Read(preBindStateKey); err == nil {
+			return latched.(*preBindState).needed
+		}
+	}
+	return pp.needsPreBind(task)
 }
 
 func (pp *PredicatesPlugin) InitPlugin() {
@@ -686,6 +765,9 @@ func (pp *PredicatesPlugin) Predicate(task *api.TaskInfo, node *api.NodeInfo, st
 				if filterStatus.Plugin == "" {
 					filterStatus.Plugin = name
 				}
+				if filterStatus = pp.adjustDRAExtendedResourceStatus(task, node, name, filterStatus); filterStatus == nil {
+					continue
+				}
 				predicateStatus = append(predicateStatus, filterStatus)
 				if util.ShouldAbort(filterStatus) {
 					return predicateStatus, false, fmt.Errorf("plugin %s predicates failed %s", name, status.Message())
@@ -742,6 +824,9 @@ func (pp *PredicatesPlugin) Predicate(task *api.TaskInfo, node *api.NodeInfo, st
 		if filterStatus.Code != api.Success {
 			if filterStatus.Plugin == "" {
 				filterStatus.Plugin = name
+			}
+			if filterStatus = pp.adjustDRAExtendedResourceStatus(task, node, name, filterStatus); filterStatus == nil {
+				continue
 			}
 			predicateStatus = append(predicateStatus, filterStatus)
 			if util.ShouldAbort(filterStatus) {
@@ -818,10 +903,16 @@ func (pp *PredicatesPlugin) onAllocate(ssn *framework.Session, event *framework.
 		return
 	}
 	if !event.Restore {
-		// run reserve plugins
-		pp.runReservePlugins(ssn, event)
-		if event.Err != nil {
-			return
+		// A pipelined task is not binding in this session and holds no cluster
+		// resources yet (its victims' claims may still own the node's devices);
+		// skipping Reserve avoids both failing on victim-held devices and
+		// leaking inFlightAllocations across sessions.
+		if event.Task.Status != api.Pipelined {
+			// run reserve plugins
+			pp.runReservePlugins(ssn, event)
+			if event.Err != nil {
+				return
+			}
 		}
 		//predicate gpu sharing
 		for _, val := range api.RegisteredDevices {
@@ -856,13 +947,25 @@ func (pp *PredicatesPlugin) onAllocate(ssn *framework.Session, event *framework.
 
 func (pp *PredicatesPlugin) runReservePlugins(ssn *framework.Session, event *framework.Event) {
 	state := ssn.GetCycleState(event.Task.UID)
+	nodeName := event.Task.NodeName
+	if nodeName == "" {
+		nodeName = event.Task.Pod.Spec.NodeName
+	}
+	if pp.reserved == nil {
+		pp.reserved = make(map[api.TaskID]reservedTask)
+	}
 
 	for _, name := range pp.ReserveOrder {
 		plugin, exists := pp.ReservePlugins[name]
 		if !exists {
 			continue
 		}
-		status := plugin.Reserve(context.TODO(), state, event.Task.Pod, event.Task.Pod.Spec.NodeName)
+		pp.reserved[event.Task.UID] = reservedTask{
+			task:     event.Task,
+			nodeName: nodeName,
+			state:    state,
+		}
+		status := plugin.Reserve(context.TODO(), state, event.Task.Pod, nodeName)
 		if !status.IsSuccess() {
 			klog.Errorf("Reserve plugin %s failed for pod %s/%s: %v", name, event.Task.Namespace, event.Task.Name, status.AsError())
 			event.Err = status.AsError()
@@ -872,8 +975,12 @@ func (pp *PredicatesPlugin) runReservePlugins(ssn *framework.Session, event *fra
 }
 
 func (pp *PredicatesPlugin) runUnReservePlugins(ssn *framework.Session, event *framework.Event) {
-	state := ssn.GetCycleState(event.Task.UID)
-	pp.runUnreservePluginsWithState(context.TODO(), state, event.Task.Pod, event.Task.Pod.Spec.NodeName)
+	r, ok := pp.reserved[event.Task.UID]
+	if !ok {
+		return
+	}
+	delete(pp.reserved, event.Task.UID)
+	pp.runUnreservePluginsWithState(context.TODO(), r.state, r.task.Pod, r.nodeName)
 }
 
 func (pp *PredicatesPlugin) runUnreservePluginsWithState(ctx context.Context, state *k8sframework.CycleState, pod *v1.Pod, nodeName string) {
@@ -891,6 +998,10 @@ func (pp *PredicatesPlugin) runUnreservePluginsWithState(ctx context.Context, st
 // Currently, if a pod has any of the following resources, we assume that the pod needs to pass extension information:
 // 1. With volumes (for VolumeBinding plugin)
 // 2. With resourceClaims (for DRA plugin)
+// 3. With extended resources that a DeviceClass maps, when DRA extended resources are
+// enabled: on a node that serves them through DRA, PreBind creates the pod's extended
+// resource claim and records it in the pod status. On a device-plugin node the DRA
+// PreBind has no allocation to write and does nothing.
 // If a pod doesn't contain any of the above resources, the pod doesn't need to set up extension information in bind context.
 func (pp *PredicatesPlugin) needsPreBind(task *api.TaskInfo) bool {
 	// Check if pod has volumes that need binding (only when VolumeBinding is enabled)
@@ -909,15 +1020,36 @@ func (pp *PredicatesPlugin) needsPreBind(task *api.TaskInfo) bool {
 		}
 	}
 
+	if pp.enabledPredicates.draExtendedResourceEnable && pp.requestsDRAExtendedResource(task) {
+		return true
+	}
+
+	return false
+}
+
+// requestsDRAExtendedResource reports whether the task requests an extended
+// resource that a DeviceClass maps, which the DRA plugin may allocate as devices.
+func (pp *PredicatesPlugin) requestsDRAExtendedResource(task *api.TaskInfo) bool {
+	if pp.Handle == nil || pp.Handle.SharedDRAManager() == nil || task.InitResreq == nil {
+		return false
+	}
+	resolver := pp.Handle.SharedDRAManager().DeviceClassResolver()
+	for name, quantity := range task.InitResreq.ScalarResources {
+		if quantity > 0 && schedutil.IsDRAExtendedResourceName(name) && resolver.GetDeviceClass(name) != nil {
+			return true
+		}
+	}
 	return false
 }
 
 func (pp *PredicatesPlugin) PreBind(ctx context.Context, bindCtx *cache.BindContext) error {
-	if !pp.needsPreBind(bindCtx.TaskInfo) {
+	// The extension is there exactly when the scheduling cycle decided the
+	// bind needs PreBind (SetupBindContextExtension).
+	extension, ok := bindCtx.Extensions[pp.Name()].(*BindContextExtension)
+	if !ok {
 		return nil
 	}
-
-	state := bindCtx.Extensions[pp.Name()].(*BindContextExtension).State
+	state := extension.State
 
 	// Run all PreBind plugins
 	for _, name := range pp.PreBindOrder {
@@ -936,16 +1068,15 @@ func (pp *PredicatesPlugin) PreBind(ctx context.Context, bindCtx *cache.BindCont
 }
 
 func (pp *PredicatesPlugin) PreBindRollBack(ctx context.Context, bindCtx *cache.BindContext) {
-	if !pp.needsPreBind(bindCtx.TaskInfo) {
+	extension, ok := bindCtx.Extensions[pp.Name()].(*BindContextExtension)
+	if !ok {
 		return
 	}
-
-	state := bindCtx.Extensions[pp.Name()].(*BindContextExtension).State
-	pp.runUnreservePluginsWithState(ctx, state, bindCtx.TaskInfo.Pod, bindCtx.TaskInfo.Pod.Spec.NodeName)
+	pp.runUnreservePluginsWithState(ctx, extension.State, bindCtx.TaskInfo.Pod, bindCtx.TaskInfo.Pod.Spec.NodeName)
 }
 
 func (pp *PredicatesPlugin) SetupBindContextExtension(state *k8sframework.CycleState, bindCtx *cache.BindContext) {
-	if !pp.needsPreBind(bindCtx.TaskInfo) {
+	if !pp.preBindNeeded(state, bindCtx.TaskInfo) {
 		return
 	}
 
@@ -984,7 +1115,22 @@ func handleSkipPrePredicatePlugin(status *fwk.Status, state *k8sframework.CycleS
 	return fmt.Errorf("plugin %s pre-predicates failed %s", pluginName, status.Message())
 }
 
-func (pp *PredicatesPlugin) OnSessionClose(ssn *framework.Session) {}
+func (pp *PredicatesPlugin) OnSessionClose(ssn *framework.Session) {
+	// Release Reserve-plugin state (such as DRA inFlightAllocations and
+	// VolumeBinding assumed claims) for any task reserved in this session that
+	// was not dispatched to bind (e.g. a pipelined gang whose allocate statement
+	// was neither committed nor discarded). Tasks in api.Binding are owned by
+	// the bind goroutine (PreBind / PreBindRollBack).
+	for uid, r := range pp.reserved {
+		delete(pp.reserved, uid)
+		if r.task.Status == api.Binding {
+			continue
+		}
+		klog.V(4).Infof("predicates, unreserving uncommitted task %s/%s on node %s at session close (status=%s)",
+			r.task.Namespace, r.task.Name, r.nodeName, r.task.Status)
+		pp.runUnreservePluginsWithState(context.TODO(), r.state, r.task.Pod, r.nodeName)
+	}
+}
 
 // ResetVolumeBindingPluginForTest resets the volumeBindingPluginInstance and volumeBindingPluginOnce for testing purposes only.
 // This function is necessary because volumeBindingPluginInstance is a global variable initialized with sync.Once,

@@ -62,6 +62,7 @@ func OpenSession(schedulerCache cache.Cache, tiers []conf.Tier, configurations [
 	for _, opt := range opts {
 		opt(options)
 	}
+	schedulerCache.SetDRAExtendedResourceEnabled(DRAExtendedResourceEnabled(tiers))
 	ssn := openSession(schedulerCache, options.unschedulableJobCache)
 	ssn.Tiers = tiers
 	ssn.Configurations = configurations
