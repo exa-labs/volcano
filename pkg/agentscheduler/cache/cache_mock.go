@@ -151,5 +151,6 @@ func (sc *SchedulerCache) initMockInformers() {
 			klog.V(3).Infof("couldn't start resource slice tracker: %v", err)
 		}
 		sc.sharedDRAManager = dynamicresources.NewDRAManager(ctx, resourceClaimCache, resourceSliceTracker, informerFactory)
+		sc.draCachesSynced = draCacheSyncs(resourceClaimCache, resourceSliceTracker)
 	}
 }
