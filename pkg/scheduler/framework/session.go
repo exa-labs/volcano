@@ -24,6 +24,7 @@ package framework
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"sort"
@@ -794,7 +795,7 @@ func (ssn *Session) Pipeline(task *api.TaskInfo, hostname string) error {
 // Allocate the task to the node in the session
 func (ssn *Session) Allocate(task *api.TaskInfo, nodeInfo *api.NodeInfo) (err error) {
 	hostname := nodeInfo.Name
-	task.Pod.Spec.NodeName = hostname
+	setTaskPodNodeName(task, hostname)
 
 	// Only update status in session
 	job, found := ssn.Jobs[task.Job]
@@ -827,12 +828,28 @@ func (ssn *Session) Allocate(task *api.TaskInfo, nodeInfo *api.NodeInfo) (err er
 	}
 
 	// Callbacks
+	var callbackErrs []error
 	for _, eh := range ssn.eventHandlers {
 		if eh.AllocateFunc != nil {
-			eh.AllocateFunc(&Event{
+			event := &Event{
 				Task: task,
-			})
+			}
+			eh.AllocateFunc(event)
+			if event.Err != nil {
+				callbackErrs = append(callbackErrs, event.Err)
+			}
 		}
+	}
+	// A failed callback, such as a Reserve plugin that could not reserve
+	// what the task binds with, leaves the task unfit to bind: take it off
+	// the node again, as the callers of Statement.Allocate do, rather than
+	// dispatch it.
+	if len(callbackErrs) != 0 {
+		if err := NewStatement(ssn).unallocate(task); err != nil {
+			klog.Errorf("Failed to unallocate task <%v/%v>: %v", task.Namespace, task.Name, err)
+		}
+		return fmt.Errorf("allocate callbacks failed for task <%v/%v> on node <%v>: %w",
+			task.Namespace, task.Name, hostname, errors.Join(callbackErrs...))
 	}
 
 	if ssn.JobReady(job) {

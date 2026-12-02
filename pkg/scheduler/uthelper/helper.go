@@ -118,6 +118,7 @@ type TestCommonStruct struct {
 	binder     cache.Binder
 	evictor    cache.Evictor
 	stsUpdator cache.StatusUpdater
+	cache      *cache.SchedulerCache
 	ssn        *framework.Session // store opened session
 }
 
@@ -126,9 +127,25 @@ var _ Interface = &TestCommonStruct{}
 // RegisterSession open session with tiers and configuration, and mock schedulerCache with self-defined FakeBinder and FakeEvictor
 func (test *TestCommonStruct) RegisterSession(tiers []conf.Tier, config []conf.Configuration) *framework.Session {
 	schedulerCache := test.createSchedulerCache()
+	test.cache = schedulerCache
 	RegisterPlugins(test.Plugins)
 	test.ssn = framework.OpenSession(schedulerCache, tiers, config)
 	return test.ssn
+}
+
+// ReopenSession closes the session RegisterSession opened and opens the next
+// one on the same scheduler cache, as the scheduler does between cycles.
+// State the cache holds across sessions, such as the DRA manager's pending
+// claim allocations, carries over.
+func (test *TestCommonStruct) ReopenSession(tiers []conf.Tier, config []conf.Configuration) *framework.Session {
+	framework.CloseSession(test.ssn)
+	test.ssn = framework.OpenSession(test.cache, tiers, config)
+	return test.ssn
+}
+
+// SchedulerCache returns the scheduler cache RegisterSession created.
+func (test *TestCommonStruct) SchedulerCache() *cache.SchedulerCache {
+	return test.cache
 }
 
 // createSchedulerCache create scheduler cache

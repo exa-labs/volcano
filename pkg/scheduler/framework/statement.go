@@ -274,7 +274,7 @@ func (s *Statement) UnPipeline(task *api.TaskInfo) error {
 func (s *Statement) Allocate(task *api.TaskInfo, nodeInfo *api.NodeInfo) (err error) {
 	errInfos := make([]error, 0)
 	hostname := nodeInfo.Name
-	task.Pod.Spec.NodeName = hostname
+	setTaskPodNodeName(task, hostname)
 
 	// Only update status in session
 	job, found := s.ssn.Jobs[task.Job]
@@ -394,9 +394,23 @@ func (s *Statement) unallocate(task *api.TaskInfo) error {
 		}
 	}
 	task.NodeName = ""
+	setTaskPodNodeName(task, "")
 	task.JobAllocatedHyperNode = ""
 
 	return nil
+}
+
+// setTaskPodNodeName sets the node of the task's pod, which the Reserve and
+// PreBind plugins read, on a copy of the pod: the pod the task was built from
+// is the scheduler cache's, shared with every later session and with the
+// informer's store, and stays as the API server has it.
+func setTaskPodNodeName(task *api.TaskInfo, nodeName string) {
+	if task.Pod == nil || task.Pod.Spec.NodeName == nodeName {
+		return
+	}
+	pod := *task.Pod
+	pod.Spec.NodeName = nodeName
+	task.Pod = &pod
 }
 
 // Discard operation for evict, pipeline and allocate
