@@ -1361,7 +1361,11 @@ func (sc *SchedulerCache) executePreBind(ctx context.Context, bindContext *BindC
 		}
 
 		if err := preBinder.PreBind(ctx, bindContext); err != nil {
-			// If PreBind fails, rollback the executed PreBinders
+			// If PreBind fails, roll back the PreBinder that failed, which
+			// may have written part of what it binds (the DRA plugin's
+			// claims) and holds the task's reservation, then the PreBinders
+			// executed before it.
+			preBinder.PreBindRollBack(ctx, bindContext)
 			for i := len(executedPreBinders) - 1; i >= 0; i-- {
 				if executedPreBinders[i] != nil {
 					executedPreBinders[i].PreBindRollBack(ctx, bindContext)
