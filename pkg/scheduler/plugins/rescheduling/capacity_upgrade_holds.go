@@ -102,6 +102,11 @@ type capacityHold struct {
 	// Moves is the mover PodGroup's move count including this move; it is
 	// carried to the successor PodGroup on claim.
 	Moves int `json:"moves"`
+	// Replica marks the move of one of several independent pods sharing
+	// the mover's PodGroup. Its claim lifts the group's cooldown clock
+	// instead of restarting it, so the next replica may move; a move that
+	// expires or is abandoned leaves the clock set when it started.
+	Replica bool `json:"replica,omitempty"`
 	// Target and From are the capacity types for logs and metrics.
 	Target string `json:"target"`
 	From   string `json:"from"`
@@ -504,8 +509,9 @@ type nodeState struct {
 	drains []capacityDrain
 }
 
-// groupStamp is a PodGroup cooldown/count update; repack also spends the
-// gpuFragmentation eviction cap shared with this strategy.
+// groupStamp is a PodGroup cooldown/count update; an empty last removes the
+// cooldown clock, and repack also spends the gpuFragmentation eviction cap
+// shared with this strategy.
 type groupStamp struct {
 	namespace, name string
 	last            string
@@ -636,10 +642,14 @@ func advanceCapacityUpgradeMoves(
 			}
 			if claimed == len(hold.Nodes) {
 				step.outcome, step.reason = "claimed", "successor bound onto held capacity"
+				last := now.UTC().Format(time.RFC3339)
+				if hold.Replica {
+					last = ""
+				}
 				for _, job := range successors {
 					step.groups = append(step.groups, groupStamp{
 						namespace: job.PodGroup.Namespace, name: job.PodGroup.Name,
-						last: now.UTC().Format(time.RFC3339), moves: hold.Moves,
+						last: last, moves: hold.Moves,
 					})
 				}
 				sort.Slice(step.groups, func(i, j int) bool {
@@ -1031,6 +1041,9 @@ func groupAnnotations(stamp groupStamp) map[string]*string {
 		CapacityUpgradeLastAnnotation:  &last,
 		CapacityUpgradeCountAnnotation: &count,
 	}
+	if last == "" {
+		annotations[CapacityUpgradeLastAnnotation] = nil
+	}
 	if stamp.repack {
 		annotations[groupEvictionAnnotation] = &one
 	}
@@ -1072,18 +1085,19 @@ func (sessionStore) stampGroup(stamp groupStamp) error {
 	return nil
 }
 
-// podGroupMoves is the PodGroup's move count; a malformed count is treated
-// as exhausted so a bad annotation can never unlock extra restarts.
-func podGroupMoves(pg *api.PodGroup, conf *capacityUpgradeConf) int {
-	raw, ok := pg.Annotations[CapacityUpgradeCountAnnotation]
-	if !ok || raw == "" {
-		return 0
+// podGroupMoves is the PodGroup's move count; ok is false for a malformed
+// count, which the caller treats as exhausted so a bad annotation can never
+// unlock extra restarts.
+func podGroupMoves(pg *api.PodGroup) (count int, ok bool) {
+	raw, found := pg.Annotations[CapacityUpgradeCountAnnotation]
+	if !found || raw == "" {
+		return 0, true
 	}
 	count, err := strconv.Atoi(strings.TrimSpace(raw))
 	if err != nil || count < 0 {
-		return conf.MaxMovesPerGroup
+		return 0, false
 	}
-	return count
+	return count, true
 }
 
 // parseIdentitySets parses the identity label configuration: alternatives
