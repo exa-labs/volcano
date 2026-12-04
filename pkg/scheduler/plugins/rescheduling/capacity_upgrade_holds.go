@@ -114,6 +114,13 @@ type capacityHold struct {
 	Until string `json:"until"`
 	// EvictedAt is set once the movers have been evicted (placing phase).
 	EvictedAt string `json:"evictedAt,omitempty"`
+	// Siblings, set with EvictedAt, are the UIDs of the pods other than the
+	// movers that carried the hold's identity at the eviction and could
+	// still land on the hold's nodes (pending, or already there). None of
+	// them is the successor, however close its creation is to EvictedAt:
+	// both times have one-second resolution, so createdAfter alone cannot
+	// tell a replica created in the eviction's second from the successor.
+	Siblings []string `json:"siblings,omitempty"`
 }
 
 // capacityDrain marks a node whose GPUs a move is vacating.
@@ -248,6 +255,7 @@ func (idx *capacityUpgradeIndex) addHold(node string, hold capacityHold) {
 	}
 	if hold.EvictedAt != "" && move.hold.EvictedAt == "" {
 		move.hold.EvictedAt = hold.EvictedAt
+		move.hold.Siblings = hold.Siblings
 	}
 	idx.groups[hold.Group] = true
 	for _, uid := range hold.Movers {
@@ -315,8 +323,25 @@ func (idx *capacityUpgradeIndex) drained(node string) bool {
 	return len(idx.drains[node]) > 0
 }
 
-// claimant reports whether a task on the node is a successor of one of the
-// node's holds: it carries a hold's identity and is not one of its movers.
+// held reports whether a node carries at least one hold.
+func (idx *capacityUpgradeIndex) held(node string) bool {
+	return len(idx.holds[node]) > 0
+}
+
+// committed reports whether a move in flight relies on the task: it is a
+// mover or a pod the move displaces (the move evicts it), or a successor
+// claiming a hold on its node.
+func (idx *capacityUpgradeIndex) committed(task *api.TaskInfo) bool {
+	if task.Pod == nil {
+		return false
+	}
+	return idx.movers[task.Pod.UID] || idx.displaced[task.Pod.UID] || idx.claimant(task.NodeName, task)
+}
+
+// claimant reports whether a task on the node may claim one of the node's
+// holds (see holdMatches). The hold predicate, the hold preference, the
+// displaceable pods and the claim itself all go by it, so they agree on
+// which pod the held GPUs are for.
 func (idx *capacityUpgradeIndex) claimant(node string, task *api.TaskInfo) bool {
 	for _, hold := range idx.holds[node] {
 		if holdMatches(hold, task) {
@@ -326,7 +351,15 @@ func (idx *capacityUpgradeIndex) claimant(node string, task *api.TaskInfo) bool 
 	return false
 }
 
-// holdMatches reports whether task may claim hold.
+// holdMatches reports whether task may claim hold: it carries the hold's
+// identity, is not one of its movers, and can be their successor.
+//
+//   - Once the movers are evicted, the successor is a pod created at or
+//     after the eviction that is not one of the hold's Siblings.
+//   - Before, a replica move has no successor yet: every other replica of
+//     the group carries the mover's identity, and one that took the held
+//     GPUs would keep the mover from ever being evicted. Other moves admit
+//     a pod carrying the identity (a gang its owner restarted on its own).
 func holdMatches(hold capacityHold, task *api.TaskInfo) bool {
 	if task.Pod == nil {
 		return false
@@ -334,6 +367,21 @@ func holdMatches(hold capacityHold, task *api.TaskInfo) bool {
 	for _, uid := range hold.Movers {
 		if types.UID(uid) == task.Pod.UID {
 			return false
+		}
+	}
+	if hold.EvictedAt == "" {
+		if hold.Replica {
+			return false
+		}
+	} else {
+		evictedAt, err := time.Parse(time.RFC3339, hold.EvictedAt)
+		if err != nil || !createdAfter(task, evictedAt) {
+			return false
+		}
+		for _, uid := range hold.Siblings {
+			if types.UID(uid) == task.Pod.UID {
+				return false
+			}
 		}
 	}
 	return identityMatches(hold.Identity, task.Pod)
@@ -581,9 +629,9 @@ func advanceCapacityUpgradeMoves(
 		}
 
 		until, err := time.Parse(time.RFC3339, hold.Until)
-		evictedAt, evictedErr := time.Time{}, error(nil)
+		var evictedErr error
 		if move.evicted() {
-			evictedAt, evictedErr = time.Parse(time.RFC3339, hold.EvictedAt)
+			_, evictedErr = time.Parse(time.RFC3339, hold.EvictedAt)
 		}
 		switch {
 		case err != nil:
@@ -618,9 +666,10 @@ func advanceCapacityUpgradeMoves(
 		if move.evicted() {
 			// Placing: release each fragment its successor has claimed;
 			// re-evict movers that are somehow still running (an earlier
-			// eviction did not take). Only pods created after the eviction
-			// count: a sibling of the mover that already ran on the target
-			// carries the same identity but is not the successor.
+			// eviction did not take). Only a successor counts (see
+			// holdMatches): a sibling of the mover that already ran on the
+			// target, or was pending at the eviction, carries the same
+			// identity but is not the successor.
 			step.movers = append(step.movers, movers...)
 			claimed := 0
 			successors := map[api.JobID]*api.JobInfo{}
@@ -628,7 +677,7 @@ func advanceCapacityUpgradeMoves(
 				fragment := move.fragments[node]
 				got := 0.0
 				for _, task := range nodes[node].Tasks {
-					if !holdMatches(fragment, task) || !placedStatus(task.Status) || !createdAfter(task, evictedAt) {
+					if !holdMatches(fragment, task) || !placedStatus(task.Status) {
 						continue
 					}
 					got += taskGpu(task, gpu)
@@ -698,6 +747,7 @@ func advanceCapacityUpgradeMoves(
 
 		evictedStamp := now.UTC().Format(time.RFC3339)
 		deadline := now.Add(ttl).UTC().Format(time.RFC3339)
+		siblings := holdSiblings(hold, jobs)
 		sources := map[string]bool{}
 		for _, mover := range movers {
 			if mover.NodeName != "" {
@@ -723,11 +773,12 @@ func advanceCapacityUpgradeMoves(
 				if holds[i].Move == id {
 					holds[i].EvictedAt = evictedStamp
 					holds[i].Until = deadline
+					holds[i].Siblings = siblings
 				}
 			}
 			idx.holds[node] = holds
 		}
-		hold.EvictedAt, hold.Until = evictedStamp, deadline
+		hold.EvictedAt, hold.Until, hold.Siblings = evictedStamp, deadline, siblings
 		move.hold = hold
 		for node := range move.fragments {
 			move.fragments[node] = idx.holdOf(node, id)
@@ -798,6 +849,37 @@ func runningMovers(hold capacityHold, jobs map[api.JobID]*api.JobInfo) []*api.Ta
 	}
 	sort.Slice(movers, func(i, j int) bool { return movers[i].Name < movers[j].Name })
 	return movers
+}
+
+// holdSiblings lists, sorted, the UIDs of the pods other than the hold's
+// movers that carry its identity and could still land on its nodes: every
+// live one not yet bound to another node. They are recorded as the hold's
+// Siblings when the movers are evicted.
+func holdSiblings(hold capacityHold, jobs map[api.JobID]*api.JobInfo) []string {
+	targets := make(map[string]bool, len(hold.Nodes))
+	for _, node := range hold.Nodes {
+		targets[node] = true
+	}
+	movers := make(map[types.UID]bool, len(hold.Movers))
+	for _, uid := range hold.Movers {
+		movers[types.UID(uid)] = true
+	}
+	siblings := make([]string, 0)
+	for _, job := range jobs {
+		for _, task := range job.Tasks {
+			if task.Pod == nil || movers[task.Pod.UID] || !liveStatus(task.Status) {
+				continue
+			}
+			if placedStatus(task.Status) && !targets[task.NodeName] {
+				continue
+			}
+			if identityMatches(hold.Identity, task.Pod) {
+				siblings = append(siblings, string(task.Pod.UID))
+			}
+		}
+	}
+	sort.Strings(siblings)
+	return siblings
 }
 
 // createdAfter reports whether the task's pod was created at or after the

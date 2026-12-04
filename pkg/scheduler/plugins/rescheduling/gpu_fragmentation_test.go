@@ -119,8 +119,15 @@ type plannedMove struct {
 	destination string
 }
 
+// plan plans a pass's drains against the capacityUpgrade moves the nodes'
+// annotations carry.
 func (f *fixture) plan(conf *gpuFragmentationConf, predicate func(*api.TaskInfo, *api.NodeInfo) error) []plannedMove {
-	drains := planGpuFragmentationDrains(f.nodes, f.jobs, f.running, conf, time.Now(), predicate)
+	return f.planWith(f.index(), conf, predicate)
+}
+
+// planWith plans a pass's drains against the given capacityUpgrade index.
+func (f *fixture) planWith(idx *capacityUpgradeIndex, conf *gpuFragmentationConf, predicate func(*api.TaskInfo, *api.NodeInfo) error) []plannedMove {
+	drains := planGpuFragmentationDrains(f.nodes, f.jobs, f.running, conf, idx, time.Now(), predicate)
 	plans := make([]plannedMove, 0)
 	for _, drain := range drains {
 		for _, move := range drain.moves {
@@ -375,6 +382,113 @@ func TestPlanSkipsSpentEvictionCap(t *testing.T) {
 
 	if plans := f.plan(newGpuFragmentationConf(), nil); len(plans) != 0 {
 		t.Fatalf("expected no plans with spent cap, got %+v", plans)
+	}
+}
+
+// A Job that runs its pods one after another keeps its finished pods in the
+// scheduler cache next to the running one, as it keeps a pod that is
+// terminating. Neither is a replica: the running pod is the PodGroup's only
+// workload and keeps the single-pod eviction cap, which its eviction spends.
+func TestPlanCapsAPodGroupWithOneLivePod(t *testing.T) {
+	for name, gone := range map[string]func(pod *v1.Pod){
+		"succeeded":   func(pod *v1.Pod) { pod.Status.Phase = v1.PodSucceeded },
+		"failed":      func(pod *v1.Pod) { pod.Status.Phase = v1.PodFailed },
+		"terminating": func(pod *v1.Pod) { pod.DeletionTimestamp = &metav1.Time{Time: time.Now()} },
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFixture(t)
+			source := f.addNode(gpuNode("source", 8, nil))
+			dest := f.addNode(gpuNode("dest", 8, nil))
+			f.placePod(t, dest, gpuPod("resident", "dest", 3, nil, nil, true), 1, "")
+			job := f.placeGroup(t, 1, map[string]string{groupEvictionAnnotation: "1"},
+				replicaPod("step-1", source.Name, "pg-serial", 1, 2*time.Hour))
+			previous := replicaPod("step-0", "", "pg-serial", 1, 3*time.Hour)
+			gone(previous)
+			if task := f.registerTask(api.NewTaskInfo(previous), 1, nil).Tasks[api.TaskID(previous.UID)]; liveStatus(task.Status) {
+				t.Fatalf("fixture: step-0 should be gone, has status %v", task.Status)
+			}
+
+			if independentReplicas(job, gpuRes) {
+				t.Fatalf("expected one live pod not to make replicas")
+			}
+			if plans := f.plan(newGpuFragmentationConf(), nil); len(plans) != 0 {
+				t.Fatalf("expected the spent cap to hold step-1, got %+v", plans)
+			}
+			delete(job.PodGroup.Annotations, groupEvictionAnnotation)
+			if plans := f.plan(newGpuFragmentationConf(), nil); len(plans) != 1 || plans[0].victim.Name != "step-1" {
+				t.Fatalf("expected step-1 movable once, got %+v", plans)
+			}
+		})
+	}
+}
+
+// holdOn writes a capacityUpgrade hold of gpus GPUs onto node for a move of
+// mover that displaces the given pods there.
+func holdOn(node *api.NodeInfo, gpus float64, mover *api.TaskInfo, displaced ...*api.TaskInfo) {
+	hold := capacityHold{
+		Move: string(mover.Job) + "@t", Group: string(mover.Job), Nodes: []string{node.Name},
+		Movers: []string{string(mover.Pod.UID)}, Identity: map[string]string{ownerIdentityKey: "owner-" + mover.Name},
+		Gpus: gpus, Until: time.Now().Add(time.Hour).UTC().Format(time.RFC3339),
+	}
+	for _, pod := range displaced {
+		hold.Displaced = append(hold.Displaced, string(pod.Pod.UID))
+	}
+	if node.Node.Annotations == nil {
+		node.Node.Annotations = map[string]string{}
+	}
+	node.Node.Annotations[CapacityUpgradeHoldsAnnotation] = mustJSON([]capacityHold{hold})
+}
+
+// A capacityUpgrade move in flight wins over a repack: its mover stays until
+// the move evicts it, a pod it displaces leaves only for it, and the GPUs it
+// holds are no drain's destination. Each case drains without the move.
+func TestPlanLeavesCapacityUpgradeMovesAlone(t *testing.T) {
+	for name, build := range map[string]func(f *fixture, inFlight bool){
+		"mover": func(f *fixture, inFlight bool) {
+			source := f.addNode(gpuNode("source", 8, nil))
+			dest := f.addNode(gpuNode("dest", 8, nil))
+			held := f.addNode(gpuNode("held", 8, nil))
+			mover := f.placePod(t, source, gpuPod("mover", "source", 1, eligible(), nil, true), 1, "")
+			f.placePod(t, dest, gpuPod("resident", "dest", 4, optedOut(), nil, true), 1, "")
+			if inFlight {
+				holdOn(held, 1, mover)
+			}
+		},
+		"displaced": func(f *fixture, inFlight bool) {
+			far := f.addNode(gpuNode("far", 8, nil))
+			held := f.addNode(gpuNode("held", 8, nil))
+			dest := f.addNode(gpuNode("dest", 8, nil))
+			mover := f.placePod(t, far, gpuPod("mover", "far", 1, optedOut(), nil, true), 1, "")
+			filler := f.placePod(t, held, gpuPod("filler", "held", 1, eligible(), nil, true), 1, "")
+			f.placePod(t, dest, gpuPod("resident", "dest", 4, optedOut(), nil, true), 1, "")
+			if inFlight {
+				holdOn(held, 1, mover, filler)
+			}
+		},
+		"held GPUs": func(f *fixture, inFlight bool) {
+			far := f.addNode(gpuNode("far", 8, nil))
+			source := f.addNode(gpuNode("source", 8, nil))
+			dest := f.addNode(gpuNode("dest", 8, nil))
+			mover := f.placePod(t, far, gpuPod("mover", "far", 1, optedOut(), nil, true), 1, "")
+			f.placePod(t, source, gpuPod("other", "source", 2, eligible(), nil, true), 1, "")
+			f.placePod(t, dest, gpuPod("resident", "dest", 6, optedOut(), nil, true), 1, "")
+			if inFlight {
+				holdOn(dest, 2, mover)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			free := newFixture(t)
+			build(free, false)
+			if plans := free.plan(newGpuFragmentationConf(), nil); len(plans) == 0 {
+				t.Fatalf("fixture: expected a drain without the move")
+			}
+			f := newFixture(t)
+			build(f, true)
+			if plans := f.plan(newGpuFragmentationConf(), nil); len(plans) != 0 {
+				t.Fatalf("expected the move left alone, got %+v", plans)
+			}
+		})
 	}
 }
 

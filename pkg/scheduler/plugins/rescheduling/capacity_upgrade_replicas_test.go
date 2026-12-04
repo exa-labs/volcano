@@ -24,6 +24,8 @@ package rescheduling
 
 import (
 	"fmt"
+	"reflect"
+	"sort"
 	"testing"
 	"time"
 
@@ -228,6 +230,105 @@ func TestUpgradeLoneReplicaKeepsTheCooldown(t *testing.T) {
 	f.completeReplicaMove(t, conf, store, plans[0], "web-0-moved", testNow)
 	if got := job.PodGroup.Annotations[CapacityUpgradeLastAnnotation]; got != testNow.Add(2*time.Minute).Format(time.RFC3339) {
 		t.Fatalf("expected the claim to restart the clock, got %q", got)
+	}
+}
+
+// pendingReplica registers a pending replica of pg-web created at the given
+// time.
+func (f *fixture) pendingReplica(name string, created time.Time) *api.TaskInfo {
+	task := api.NewTaskInfo(successorPod(name, "pg-web", 1, -4, created))
+	f.registerTask(task, 1, nil)
+	return task
+}
+
+// A replica move holds its GPUs for the mover's successor alone. Every
+// other replica of the group carries the mover's identity, so without that
+// a replica already pending when the move starts takes the GPUs as soon as
+// the displaced filler frees them (allocate runs before move maintenance in
+// a session), the mover can then never be evicted, and the move expires
+// with its cooldown and budget spent. The siblings stay off the held GPUs
+// before the eviction and after it, a sibling created in the eviction's own
+// second included, and the successor the eviction makes takes them.
+func TestUpgradeReplicaHoldIsForTheSuccessorAlone(t *testing.T) {
+	f := newFixture(t)
+	f.addNode(tierNode("spot-1", "spot", "a"))
+	reserved := f.addNode(tierNode("reserved-1", "reserved", "a"))
+	mover := f.only(t, f.placeGroup(t, 1, nil, tierPod("web-0", "spot-1", "pg-web", 1, -4, time.Hour)))
+	pending := f.pendingReplica("web-pending", testNow.Add(-5*time.Minute))
+	f.fillers(t, "reserved-1", 8, 1, -9)
+	conf := displacingConf(-9)
+	store := newMemStore(f)
+
+	plans := f.pass(t, conf, store, testNow)
+	if len(plans) != 1 || !sameTask(plans[0].members[0], mover) || !plans[0].replica || len(displacedNames(plans[0])) != 1 {
+		t.Fatalf("expected web-0 moved as a replica over one filler, got %+v", plans)
+	}
+	// keptOff runs a session's allocate for a sibling: neither the hold
+	// predicate nor the hold preference may hand it the held GPU.
+	keptOff := func(phase string, sibling *api.TaskInfo) {
+		t.Helper()
+		idx := f.index()
+		if got := allocateLike(sibling, []*api.NodeInfo{reserved}, capacityUpgradePredicateFn(idx, gpuRes)); got != "" {
+			t.Fatalf("%s: %s took the GPU held for web-0's successor on %s", phase, sibling.Name, got)
+		}
+		if score, _ := capacityUpgradeNodeOrderFn(idx, gpuRes)(sibling, reserved); score != 0 {
+			t.Fatalf("%s: %s steered onto the held node (score %v)", phase, sibling.Name, score)
+		}
+	}
+
+	// Session 2: the hold displaces one filler.
+	steps, evictions := f.advance(conf, store, testNow.Add(10*time.Second), nil)
+	if len(steps) != 1 || steps[0].outcome != "displacing" || len(evictions) != 1 {
+		t.Fatalf("expected one filler displaced, got %+v / %v", steps, names(evictions))
+	}
+	filler := evictions[0]
+	f.evict(t, filler)
+
+	// Session 3: the filler is terminating; its GPU is not pipelined to the
+	// sibling. Session 4: the filler is gone; its idle GPU is not bound to
+	// the sibling either, so maintenance evicts the mover. A sibling is
+	// created in the very second of the eviction.
+	keptOff("filler terminating", pending)
+	f.remove(t, filler)
+	keptOff("held GPU idle", pending)
+	evictedAt := testNow.Add(time.Minute)
+	late := f.pendingReplica("web-late", evictedAt)
+	steps, evictions = f.advance(conf, store, evictedAt, nil)
+	if len(steps) != 1 || steps[0].reason != "held capacity idle" || len(evictions) != 1 || !sameTask(evictions[0], mover) {
+		t.Fatalf("expected web-0 evicted onto the held GPU, got %+v / %v", steps, names(evictions))
+	}
+	want := []string{string(pending.Pod.UID), string(late.Pod.UID)}
+	sort.Strings(want)
+	if holds := f.holdsOn(t, "reserved-1"); len(holds) != 1 || !reflect.DeepEqual(holds[0].Siblings, want) {
+		t.Fatalf("expected the hold to record the pending siblings %v, got %+v", want, holds)
+	}
+	f.evict(t, mover)
+
+	// Session 5: the siblings still stay off; the successor is steered
+	// onto the held GPU.
+	keptOff("placing", pending)
+	keptOff("placing", late)
+	successor := api.NewTaskInfo(successorPod("web-0-moved", "pg-web", 1, -4, evictedAt.Add(30*time.Second)))
+	idx := f.index()
+	if got := allocateLike(successor, []*api.NodeInfo{reserved}, capacityUpgradePredicateFn(idx, gpuRes)); got != "reserved-1" {
+		t.Fatalf("expected the successor admitted onto the held GPU, got %q", got)
+	}
+	if score, _ := capacityUpgradeNodeOrderFn(idx, gpuRes)(successor, reserved); score != heldNodePreference {
+		t.Fatalf("expected the successor steered onto the held node, got %v", score)
+	}
+
+	// A sibling that lands on the held node all the same (created in the
+	// eviction's second, so createdAfter cannot tell it apart) does not
+	// claim the hold; the successor does.
+	f.jobs[late.Job].DeleteTaskInfo(late)
+	landed := f.bind(t, late.Pod, "reserved-1", 1)
+	if steps, _ := f.advance(conf, store, evictedAt.Add(40*time.Second), nil); len(steps) != 0 {
+		t.Fatalf("expected no claim by the sibling, got %+v", steps)
+	}
+	f.remove(t, landed)
+	f.bind(t, successor.Pod, "reserved-1", 1)
+	if steps, _ := f.advance(conf, store, evictedAt.Add(time.Minute), nil); len(steps) != 1 || steps[0].outcome != "claimed" {
+		t.Fatalf("expected the successor to claim the hold, got %+v", steps)
 	}
 }
 

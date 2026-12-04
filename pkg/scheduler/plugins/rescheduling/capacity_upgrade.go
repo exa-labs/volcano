@@ -749,9 +749,6 @@ func capacityUpgradeCandidateFor(
 		if task.Priority > conf.MaxVictimPriority || conf.shielded(task.Pod) {
 			return cand, false
 		}
-		if task.Status != api.Releasing && !api.CompletedStatus(task.Status) {
-			cand.replicas++
-		}
 		sessionTask, isRunning := running[task.Pod.UID]
 		started := podStartTime(task.Pod)
 		node, onNode := nodes[task.NodeName]
@@ -784,6 +781,7 @@ func capacityUpgradeCandidateFor(
 	if len(cand.members) == 0 || cand.maxRank == 0 {
 		return cand, false
 	}
+	cand.replicas = liveGpuTasks(job, gpu)
 	cand.replica = !cand.gang && cand.replicas > 1
 	if limit := conf.movesLimit(cand); limit > 0 && cand.moves >= limit {
 		return cand, false

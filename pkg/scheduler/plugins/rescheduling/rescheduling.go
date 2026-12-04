@@ -135,7 +135,7 @@ func (rp *reschedulingPlugin) OnSessionOpen(ssn *framework.Session) {
 
 	victimFns := everySessionVictimFns
 	if timeToRun(configs.interval) {
-		for _, strategy := range configs.strategies {
+		for _, strategy := range victimOrder(configs.strategies) {
 			if VictimFn[strategy.Name] != nil {
 				klog.V(4).Infof("strategy: %s\n", strategy.Name)
 				victimFns = append(victimFns, VictimFn[strategy.Name])
@@ -147,6 +147,31 @@ func (rp *reschedulingPlugin) OnSessionOpen(ssn *framework.Session) {
 	if len(victimFns) > 0 {
 		ssn.AddVictimTasksFns(rp.Name(), victimFns)
 	}
+}
+
+// victimOrder is the order the strategies' victim functions run in a pass:
+// as configured, except that capacityUpgrade runs first. Every strategy sees
+// the same running pods and nothing is evicted until all have run, so a
+// strategy can only stay clear of another's choices if it runs after it.
+// capacityUpgrade evicts nothing when it starts a move, but the move counts
+// on its movers and the pods it displaces staying where they are until it
+// evicts them, and on its held GPUs staying free; gpuFragmentation, running
+// after it, leaves them alone (see GpuFragmentationStrategy), while a move
+// started after a repack had picked its mover would be abandoned with its
+// cooldown and budget spent.
+func victimOrder(strategies []Strategy) []Strategy {
+	ordered := make([]Strategy, 0, len(strategies))
+	for _, strategy := range strategies {
+		if strategy.Name == CapacityUpgradeStrategy {
+			ordered = append(ordered, strategy)
+		}
+	}
+	for _, strategy := range strategies {
+		if strategy.Name != CapacityUpgradeStrategy {
+			ordered = append(ordered, strategy)
+		}
+	}
+	return ordered
 }
 
 // sumNodeOrderFns composes node-order functions by adding their scores; the

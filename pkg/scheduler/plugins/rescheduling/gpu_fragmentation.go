@@ -50,6 +50,12 @@ import (
 // the recently drained source steer them to the fuller nodes. A per-node
 // cooldown (a node drained or filled by a drain cannot be drained again until
 // it expires) and per-workload eviction limits are the anti-thrash mechanism.
+//
+// Next to the capacityUpgrade strategy, moves in flight win: a node holding
+// GPUs for a move is not drained, its held GPUs are not a destination, and a
+// pod a move evicts or relies on is not movable. The rescheduling plugin
+// runs capacityUpgrade first in a pass (see victimOrder), so this covers the
+// moves it started in the same pass too.
 const GpuFragmentationStrategy = "gpuFragmentation"
 
 // DefaultGpuFragmentationConf holds the default (dry-run) configuration.
@@ -170,6 +176,13 @@ var victimsFnForGpuFragmentation = func(tasks []*api.TaskInfo) []*api.TaskInfo {
 		conf.parse(params)
 	}
 	gpuRepackPasses.Inc()
+	gpu := v1.ResourceName(conf.GpuResource)
+	// Without the capacityUpgrade strategy no move is in flight: its hold
+	// annotations, if any are left, are maintained and honoured by nothing.
+	idx := sessionCapacityUpgrade
+	if idx == nil {
+		idx = newCapacityUpgradeIndex()
+	}
 
 	running := make(map[types.UID]*api.TaskInfo, len(tasks))
 	for _, task := range tasks {
@@ -183,7 +196,7 @@ var victimsFnForGpuFragmentation = func(tasks []*api.TaskInfo) []*api.TaskInfo {
 	// victims) with a pod deep-copy per call.
 	probes := make(map[types.UID]*api.TaskInfo)
 	preFailed := make(map[types.UID]error)
-	drains := planGpuFragmentationDrains(Session.Nodes, Session.Jobs, running, conf, time.Now(), func(task *api.TaskInfo, node *api.NodeInfo) error {
+	drains := planGpuFragmentationDrains(Session.Nodes, Session.Jobs, running, conf, idx, time.Now(), func(task *api.TaskInfo, node *api.NodeInfo) error {
 		uid := task.Pod.UID
 		if err, ok := preFailed[uid]; ok {
 			return err
@@ -225,7 +238,7 @@ var victimsFnForGpuFragmentation = func(tasks []*api.TaskInfo) []*api.TaskInfo {
 			drain.source, drain.pool, len(drain.moves), drain.gain, drain.destinations())
 		evicted := 0
 		for _, move := range drain.moves {
-			if err := stampGpuFragmentationVictim(move.victim); err != nil {
+			if err := stampGpuFragmentationVictim(move.victim, gpu); err != nil {
 				klog.Errorf("gpuFragmentation: skip eviction of %s/%s, failed to record move: %v",
 					move.victim.Namespace, move.victim.Name, err)
 				gpuRepackStampFailures.WithLabelValues("victim").Inc()
@@ -239,7 +252,7 @@ var victimsFnForGpuFragmentation = func(tasks []*api.TaskInfo) []*api.TaskInfo {
 		drain.observe("live", evicted)
 		gpuRepackLastDrain.WithLabelValues(drain.pool).SetToCurrentTime()
 	}
-	recordShuffleEvictions(GpuFragmentationStrategy, conf.EvictionCost.book(Session.Jobs, v1.ResourceName(conf.GpuResource), time.Now()), victims)
+	recordShuffleEvictions(GpuFragmentationStrategy, conf.EvictionCost.book(Session.Jobs, gpu, time.Now()), victims)
 	return victims
 }
 
@@ -331,12 +344,16 @@ func probeTask(task *api.TaskInfo) *api.TaskInfo {
 // cheapest tier only defragments it, and the idle capacity a drain takes is
 // spent for the rest of the pass. Equally-utilized nodes tie-break toward
 // the one running lower-priority victims, then fewer victims, so the
-// cheapest-to-disrupt workload moves.
+// cheapest-to-disrupt workload moves. The capacityUpgrade moves in flight
+// (idx) are left alone: a node holding GPUs for one is never drained (it is
+// about to fill, so its fullness is stale), the GPUs it holds are not idle
+// to any drain, and a pod a move relies on is not movable.
 func planGpuFragmentationDrains(
 	nodes map[string]*api.NodeInfo,
 	jobs map[api.JobID]*api.JobInfo,
 	running map[types.UID]*api.TaskInfo,
 	conf *gpuFragmentationConf,
+	idx *capacityUpgradeIndex,
 	now time.Time,
 	predicate func(*api.TaskInfo, *api.NodeInfo) error,
 ) []gpuFragmentationDrain {
@@ -381,10 +398,10 @@ func planGpuFragmentationDrains(
 		}
 		sources := make([]drainable, 0, len(members))
 		for _, member := range members {
-			if !nodeCooled(member, conf, now) {
+			if !nodeCooled(member, conf, now) || idx.held(member.Name) {
 				continue
 			}
-			victims := movableGpuTasks(member, jobs, running, conf, gpu, now)
+			victims := movableGpuTasks(member, jobs, running, conf, idx, gpu, now)
 			if len(victims) == 0 {
 				continue
 			}
@@ -410,7 +427,7 @@ func planGpuFragmentationDrains(
 			}
 			return sources[i].source.Name < sources[j].source.Name
 		})
-		ledger := newDrainLedger(members)
+		ledger := newDrainLedger(members, idx, gpu)
 		for _, cand := range sources {
 			source, victims := cand.source, cand.victims
 			if conf.MaxVictims > 0 && planned+len(victims) > conf.MaxVictims {
@@ -474,25 +491,29 @@ func nodeCooled(node *api.NodeInfo, conf *gpuFragmentationConf, now time.Time) b
 }
 
 // drainLedger carries the capacity already promised by earlier drains in the
-// pass: idle resources per node, net of simulated placements, plus the set
-// of nodes an earlier drain emptied or filled. A drained source is about to
-// lose its pods, so its live fullness is stale and it must not receive; a
-// destination is about to gain pods and will be stamped, so it must not be
-// drained in the same pass.
+// pass: idle resources per node, net of the GPUs capacityUpgrade holds and
+// of simulated placements, plus the set of nodes an earlier drain emptied or
+// filled. A drained source is about to lose its pods, so its live fullness
+// is stale and it must not receive; a destination is about to gain pods and
+// will be stamped, so it must not be drained in the same pass.
 type drainLedger struct {
 	idle    map[string]*api.Resource
 	drained map[string]bool
 	filled  map[string]bool
 }
 
-func newDrainLedger(members []*api.NodeInfo) *drainLedger {
+func newDrainLedger(members []*api.NodeInfo, idx *capacityUpgradeIndex, gpu v1.ResourceName) *drainLedger {
 	ledger := &drainLedger{
 		idle:    make(map[string]*api.Resource, len(members)),
 		drained: make(map[string]bool),
 		filled:  make(map[string]bool),
 	}
 	for _, node := range members {
-		ledger.idle[node.Name] = node.Idle.Clone()
+		idle := node.Idle.Clone()
+		if outstanding := idx.outstanding(node.Name); outstanding > 0 {
+			idle.SetScalar(gpu, max(idle.Get(gpu)-outstanding, 0))
+		}
+		ledger.idle[node.Name] = idle
 	}
 	return ledger
 }
@@ -534,6 +555,7 @@ func movableGpuTasks(
 	jobs map[api.JobID]*api.JobInfo,
 	running map[types.UID]*api.TaskInfo,
 	conf *gpuFragmentationConf,
+	idx *capacityUpgradeIndex,
 	gpu v1.ResourceName,
 	now time.Time,
 ) []*api.TaskInfo {
@@ -546,7 +568,7 @@ func movableGpuTasks(
 		if task.Resreq.Get(gpu) <= 0 && task.InitResreq.Get(gpu) <= 0 {
 			continue
 		}
-		sessionTask := movableTask(task, jobs, running, conf, now)
+		sessionTask := movableTask(task, jobs, running, conf, idx, gpu, now)
 		if sessionTask == nil {
 			return nil
 		}
@@ -557,16 +579,18 @@ func movableGpuTasks(
 }
 
 // movableTask returns the session-side counterpart of a node-local task iff
-// the task is safe to move, nil otherwise: running, not opted out, not
-// protected, at or below the movable priority ceiling, owned by a controller
-// that will recreate it, and not part of a gang (minMember > 1). The
-// workload's eviction limit depends on its PodGroup:
+// the task is safe to move, nil otherwise: running, not relied on by a
+// capacityUpgrade move in flight (as its mover, a pod it displaces or its
+// successor), not opted out, not protected, at or below the movable priority
+// ceiling, owned by a controller that will recreate it, and not part of a
+// gang (minMember > 1). The workload's eviction limit depends on its
+// PodGroup (see independentReplicas):
 //
-//   - A PodGroup with a single task carries an eviction cap
+//   - A PodGroup with a single live GPU task carries an eviction cap
 //     (groupEvictionAnnotation), spent by the first eviction, whether by
 //     this strategy or by a capacityUpgrade move.
-//   - A PodGroup of independent replicas (minMember <= 1 and several
-//     tasks, as the PodGroup a ReplicaSet's pods share) is not capped: a
+//   - A PodGroup of independent replicas (minMember <= 1 and several live
+//     GPU tasks, as the PodGroup a ReplicaSet's pods share) is not capped: a
 //     cap on the shared group would pin every replica for the group's
 //     lifetime after its first eviction. Instead each replica must have
 //     been running for at least the cooldown, so a replacement that an
@@ -578,6 +602,8 @@ func movableTask(
 	jobs map[api.JobID]*api.JobInfo,
 	running map[types.UID]*api.TaskInfo,
 	conf *gpuFragmentationConf,
+	idx *capacityUpgradeIndex,
+	gpu v1.ResourceName,
 	now time.Time,
 ) *api.TaskInfo {
 	if task.Pod == nil {
@@ -587,7 +613,7 @@ func movableTask(
 	// victim's status in place, so the session-side task must be returned
 	// or node resource accounting corrupts and the scheduler panics.
 	sessionTask, isRunning := running[task.Pod.UID]
-	if !isRunning {
+	if !isRunning || idx.committed(task) {
 		return nil
 	}
 	if task.Pod.Labels[conf.OptOutLabel] == "false" {
@@ -616,7 +642,7 @@ func movableTask(
 	if job.PodGroup.Spec.MinMember > 1 {
 		return nil
 	}
-	if independentReplicas(job) {
+	if independentReplicas(job, gpu) {
 		started := podStartTime(task.Pod)
 		if started.IsZero() || now.Sub(started) < time.Duration(conf.CooldownSeconds)*time.Second {
 			return nil
@@ -629,10 +655,35 @@ func movableTask(
 	return sessionTask
 }
 
-// independentReplicas reports whether the job's PodGroup holds several pods
-// that are not a gang (minMember <= 1), each a workload of its own.
-func independentReplicas(job *api.JobInfo) bool {
-	return job.PodGroup != nil && job.PodGroup.Spec.MinMember <= 1 && len(job.Tasks) > 1
+// independentReplicas reports whether the job's PodGroup holds several live
+// GPU pods that are not a gang (minMember <= 1), each a workload of its own.
+// Planning and stamping both go by it, and capacityUpgrade counts replicas
+// the same way.
+func independentReplicas(job *api.JobInfo, gpu v1.ResourceName) bool {
+	return job.PodGroup != nil && job.PodGroup.Spec.MinMember <= 1 && liveGpuTasks(job, gpu) > 1
+}
+
+// liveGpuTasks counts the job's GPU tasks that are neither finished nor
+// terminating. The scheduler cache keeps both in the job (the finished pods
+// of a Job that runs its pods one after another, a replica on its way out),
+// and neither is a workload that may still be moved.
+func liveGpuTasks(job *api.JobInfo, gpu v1.ResourceName) int {
+	live := 0
+	for _, task := range job.Tasks {
+		if task.Resreq.Get(gpu) <= 0 && task.InitResreq.Get(gpu) <= 0 {
+			continue
+		}
+		if liveStatus(task.Status) {
+			live++
+		}
+	}
+	return live
+}
+
+// liveStatus reports whether a task's pod is neither finished nor
+// terminating.
+func liveStatus(status api.TaskStatus) bool {
+	return status != api.Releasing && !api.CompletedStatus(status)
 }
 
 // maxVictimPriority returns the highest pod priority in the victim set;
@@ -792,12 +843,12 @@ func stampGpuFragmentationNodes(drain gpuFragmentationDrain) error {
 // before eviction. Failure aborts this victim's eviction so its cap cannot
 // be silently overspent. A PodGroup of independent replicas has no cap (see
 // movableTask) and is not stamped.
-func stampGpuFragmentationVictim(victim *api.TaskInfo) error {
+func stampGpuFragmentationVictim(victim *api.TaskInfo, gpu v1.ResourceName) error {
 	job := Session.Jobs[victim.Job]
 	if job == nil || job.PodGroup == nil {
 		return fmt.Errorf("podgroup for %s/%s not found", victim.Namespace, victim.Name)
 	}
-	if independentReplicas(job) {
+	if independentReplicas(job, gpu) {
 		return nil
 	}
 	pgPatch := []byte(fmt.Sprintf(`{"metadata":{"annotations":{%q:"1"}}}`, groupEvictionAnnotation))
