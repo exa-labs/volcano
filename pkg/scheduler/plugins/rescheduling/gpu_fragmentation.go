@@ -32,6 +32,7 @@ import (
 	"k8s.io/klog/v2"
 
 	"volcano.sh/volcano/pkg/scheduler/api"
+	"volcano.sh/volcano/pkg/scheduler/plugins/capacitycost"
 )
 
 // GpuFragmentationStrategy drains fragmented nodes, emptiest first, until the
@@ -39,13 +40,16 @@ import (
 // movable and provably fit, under a simulated first-fit-decreasing placement
 // over capacity shared by all drains in the pass, onto other nodes in the
 // same pool that are at least as (fractionally) full. With crossPool enabled
-// the pool boundary disappears: all GPU nodes form one candidate set and the
+// the pool boundary disappears: all GPU nodes form one candidate set, the
 // workloads' own node selection (evaluated through the session predicates) is
-// the only placement filter. Replacements are recreated by the pods'
-// controllers and scheduled normally; binpack scoring plus a penalty on the
-// recently drained source steer them to the fuller nodes. A per-node cooldown
-// (a node drained or filled by a drain cannot be drained again until it
-// expires) and per-PodGroup eviction caps are the anti-thrash mechanism.
+// the only placement filter, and the capacity tier (the capacitycost rank,
+// reserved < spot < on-demand by default) orders the drains: a node never
+// drains onto a pricier tier, drains onto a cheaper tier regardless of
+// fullness, and pricier tiers drain first. Replacements are recreated by the
+// pods' controllers and scheduled normally; binpack scoring plus a penalty on
+// the recently drained source steer them to the fuller nodes. A per-node
+// cooldown (a node drained or filled by a drain cannot be drained again until
+// it expires) and per-workload eviction limits are the anti-thrash mechanism.
 const GpuFragmentationStrategy = "gpuFragmentation"
 
 // DefaultGpuFragmentationConf holds the default (dry-run) configuration.
@@ -55,6 +59,9 @@ var DefaultGpuFragmentationConf = map[string]interface{}{
 	"poolLabel":         "karpenter.sh/nodepool",
 	"optOutLabel":       "exa.ai/repack-eligible",
 	"crossPool":         false,
+	"nodeLabelKey":      capacitycost.DefaultNodeLabelKey,
+	"order":             capacitycost.DefaultOrder,
+	"unlabeledRank":     capacitycost.DefaultUnlabeledRank,
 	"cooldownSeconds":   1800,
 	"maxVictims":        8,
 	"maxVictimPriority": -1,
@@ -92,9 +99,20 @@ type gpuFragmentationConf struct {
 	// filter, and the per-pass victim budget applies cluster-wide instead of
 	// per pool.
 	CrossPool bool `mapstructure:"crossPool"`
+	// NodeLabelKey, Order and UnlabeledRank define the capacity tier exactly
+	// as in the capacitycost plugin (and the capacityUpgrade strategy); keep
+	// them identical in the scheduler configuration so placement, upgrades
+	// and repacking agree on what is cheaper. They apply in crossPool mode
+	// only.
+	NodeLabelKey  string `mapstructure:"nodeLabelKey"`
+	Order         string `mapstructure:"order"`
+	UnlabeledRank int    `mapstructure:"unlabeledRank"`
 	// CooldownSeconds is how long a node that was drained, or received a
 	// drain's victims, is held from being drained itself. It is per node, so
-	// one drain never holds the rest of the pool.
+	// one drain never holds the rest of the pool. It is also the minimum age
+	// of a movable pod in a PodGroup of independent replicas (see
+	// movableTask), so a replacement a drain just caused is not moved again
+	// before the nodes it landed on have cooled.
 	CooldownSeconds int `mapstructure:"cooldownSeconds"`
 	// MaxVictims caps total evictions per pass, so it also bounds how many
 	// nodes a pass drains. A node's move set is atomic: it is only taken when
@@ -128,6 +146,15 @@ func (c *gpuFragmentationConf) parse(configs map[string]interface{}) {
 		klog.Errorf("gpuFragmentation: bad strategy params, keeping defaults: %v", err)
 		*c = *newGpuFragmentationConf()
 	}
+}
+
+// tier returns the node's capacity rank (0 = cheapest) in crossPool mode.
+// Per-pool mode ranks every node equal, keeping fullness the only order.
+func (c *gpuFragmentationConf) tier() func(*api.NodeInfo) int {
+	if !c.CrossPool {
+		return func(*api.NodeInfo) int { return 0 }
+	}
+	return capacitycost.NewRanker(c.NodeLabelKey, c.Order, c.UnlabeledRank).Rank
 }
 
 var victimsFnForGpuFragmentation = func(tasks []*api.TaskInfo) []*api.TaskInfo {
@@ -292,16 +319,19 @@ func probeTask(task *api.TaskInfo) *api.TaskInfo {
 // planGpuFragmentationDrains drains nodes emptiest-first within each pool
 // (or across the cluster when crossPool merges it into a single group) until
 // conf.MaxVictims evictions are planned. A node drains only when every GPU
-// task on it is movable (single-member PodGroup, unspent eviction cap, at or
-// below the priority ceiling, controller-owned, not opted out or protected),
-// its own cooldown clock has expired, and a simulated first-fit-decreasing
-// placement fits all of them onto other pool nodes that are at least as full
-// (fractionally, so mixed-size pools compare fullness fairly), passing
-// resources and predicates. Drains within a pass share one idle-capacity
-// ledger and never reuse a node already drained or filled by an earlier
-// drain, so the plans compose without double-booking. Equally-utilized nodes
-// tie-break toward the one running lower-priority victims, then fewer
-// victims, so the cheapest-to-disrupt workload moves.
+// task on it is movable (see movableTask), its own cooldown clock has
+// expired, and a simulated first-fit-decreasing placement fits all of them
+// onto other pool nodes that are at least as full (fractionally, so
+// mixed-size pools compare fullness fairly) or, in crossPool mode, on a
+// cheaper capacity tier, passing resources and predicates. Drains within a
+// pass share one idle-capacity ledger and never reuse a node already drained
+// or filled by an earlier drain, so the plans compose without double-booking.
+// In crossPool mode pricier tiers drain first: such a drain frees a billable
+// node and moves its pods onto cheaper capacity, while a drain within the
+// cheapest tier only defragments it, and the idle capacity a drain takes is
+// spent for the rest of the pass. Equally-utilized nodes tie-break toward
+// the one running lower-priority victims, then fewer victims, so the
+// cheapest-to-disrupt workload moves.
 func planGpuFragmentationDrains(
 	nodes map[string]*api.NodeInfo,
 	jobs map[api.JobID]*api.JobInfo,
@@ -311,6 +341,7 @@ func planGpuFragmentationDrains(
 	predicate func(*api.TaskInfo, *api.NodeInfo) error,
 ) []gpuFragmentationDrain {
 	gpu := v1.ResourceName(conf.GpuResource)
+	rank := conf.tier()
 	pools := make(map[string][]*api.NodeInfo)
 	for _, node := range nodes {
 		if node.Node == nil || node.Allocatable.Get(gpu) <= 0 {
@@ -353,13 +384,16 @@ func planGpuFragmentationDrains(
 			if !nodeCooled(member, conf, now) {
 				continue
 			}
-			victims := movableGpuTasks(member, jobs, running, conf, gpu)
+			victims := movableGpuTasks(member, jobs, running, conf, gpu, now)
 			if len(victims) == 0 {
 				continue
 			}
 			sources = append(sources, drainable{source: member, victims: victims, price: conf.EvictionCost.drainPrice(book, member, victims, gpu)})
 		}
 		sort.SliceStable(sources, func(i, j int) bool {
+			if ri, rj := rank(sources[i].source), rank(sources[j].source); ri != rj {
+				return ri > rj
+			}
 			ui, uj := gpuFullness(sources[i].source, gpu), gpuFullness(sources[j].source, gpu)
 			if ui != uj {
 				return ui < uj
@@ -380,8 +414,8 @@ func planGpuFragmentationDrains(
 		for _, cand := range sources {
 			source, victims := cand.source, cand.victims
 			if conf.MaxVictims > 0 && planned+len(victims) > conf.MaxVictims {
-				// Falling through to a fuller source under budget pressure
-				// would silently invert the emptiest-first policy.
+				// Falling through to a later source under budget pressure
+				// would silently invert the tier and emptiest-first order.
 				break
 			}
 			if ledger.touched(source.Name) {
@@ -400,12 +434,12 @@ func planGpuFragmentationDrains(
 			}
 			if overCap && !conf.EvictionCost.DryRun {
 				// Count the skip only if the drain could have happened.
-				if moves := simulateDrain(members, source, victims, gpu, ledger.clone(), predicate); len(moves) > 0 {
+				if moves := simulateDrain(members, source, victims, gpu, rank, ledger.clone(), predicate); len(moves) > 0 {
 					caught(moves, "skipped")
 				}
 				continue
 			}
-			moves := simulateDrain(members, source, victims, gpu, ledger, predicate)
+			moves := simulateDrain(members, source, victims, gpu, rank, ledger, predicate)
 			if len(moves) == 0 {
 				continue
 			}
@@ -492,17 +526,16 @@ func gpuFullness(node *api.NodeInfo, gpu v1.ResourceName) float64 {
 }
 
 // movableGpuTasks returns every GPU-consuming task on the node iff all of
-// them are safe to move: running, not opted out, not protected, at or below
-// the movable priority ceiling, owned by a controller that will recreate
-// them, in a single-member PodGroup with an unspent eviction cap. Draining is
-// all-or-nothing — one immovable GPU task keeps the node's GPUs stranded, so
-// evicting the others would churn pods without freeing the node.
+// them are safe to move (see movableTask). Draining is all-or-nothing — one
+// immovable GPU task keeps the node's GPUs stranded, so evicting the others
+// would churn pods without freeing the node.
 func movableGpuTasks(
 	node *api.NodeInfo,
 	jobs map[api.JobID]*api.JobInfo,
 	running map[types.UID]*api.TaskInfo,
 	conf *gpuFragmentationConf,
 	gpu v1.ResourceName,
+	now time.Time,
 ) []*api.TaskInfo {
 	used := node.Used.Get(gpu)
 	if used <= 0 || used >= node.Allocatable.Get(gpu) {
@@ -513,7 +546,7 @@ func movableGpuTasks(
 		if task.Resreq.Get(gpu) <= 0 && task.InitResreq.Get(gpu) <= 0 {
 			continue
 		}
-		sessionTask := movableTask(task, jobs, running, conf)
+		sessionTask := movableTask(task, jobs, running, conf, now)
 		if sessionTask == nil {
 			return nil
 		}
@@ -524,12 +557,28 @@ func movableGpuTasks(
 }
 
 // movableTask returns the session-side counterpart of a node-local task iff
-// the task is safe to move, nil otherwise.
+// the task is safe to move, nil otherwise: running, not opted out, not
+// protected, at or below the movable priority ceiling, owned by a controller
+// that will recreate it, and not part of a gang (minMember > 1). The
+// workload's eviction limit depends on its PodGroup:
+//
+//   - A PodGroup with a single task carries an eviction cap
+//     (groupEvictionAnnotation), spent by the first eviction, whether by
+//     this strategy or by a capacityUpgrade move.
+//   - A PodGroup of independent replicas (minMember <= 1 and several
+//     tasks, as the PodGroup a ReplicaSet's pods share) is not capped: a
+//     cap on the shared group would pin every replica for the group's
+//     lifetime after its first eviction. Instead each replica must have
+//     been running for at least the cooldown, so a replacement that an
+//     eviction just created is never evicted again before the nodes it
+//     landed on have cooled. The pod's start time is durable, so the limit
+//     holds across scheduler restarts without any stamp.
 func movableTask(
 	task *api.TaskInfo,
 	jobs map[api.JobID]*api.JobInfo,
 	running map[types.UID]*api.TaskInfo,
 	conf *gpuFragmentationConf,
+	now time.Time,
 ) *api.TaskInfo {
 	if task.Pod == nil {
 		return nil
@@ -564,13 +613,26 @@ func movableTask(
 	if !ok || job.PodGroup == nil {
 		return nil
 	}
-	if len(job.Tasks) != 1 || job.PodGroup.Spec.MinMember > 1 {
+	if job.PodGroup.Spec.MinMember > 1 {
 		return nil
+	}
+	if independentReplicas(job) {
+		started := podStartTime(task.Pod)
+		if started.IsZero() || now.Sub(started) < time.Duration(conf.CooldownSeconds)*time.Second {
+			return nil
+		}
+		return sessionTask
 	}
 	if raw, ok := job.PodGroup.Annotations[groupEvictionAnnotation]; ok && raw != "0" {
 		return nil
 	}
 	return sessionTask
+}
+
+// independentReplicas reports whether the job's PodGroup holds several pods
+// that are not a gang (minMember <= 1), each a workload of its own.
+func independentReplicas(job *api.JobInfo) bool {
+	return job.PodGroup != nil && job.PodGroup.Spec.MinMember <= 1 && len(job.Tasks) > 1
 }
 
 // maxVictimPriority returns the highest pod priority in the victim set;
@@ -597,13 +659,16 @@ type gpuFragmentationMove struct {
 // simulateDrain proves the whole victim set fits on other pool nodes today
 // via first-fit-decreasing placement over the ledger's idle capacity, so two
 // victims — in this drain or an earlier one in the pass — cannot both claim
-// the same free GPU. Destinations must be at least as (fractionally) full as
-// the source (equally-full nodes consolidate in one deterministic direction —
-// the planner's source ordering — instead of swapping pods), must not have
-// been drained earlier in the pass, and are tried fullest-first. Returns nil
-// unless every victim places, in which case the drain is committed to the
-// ledger; the replacements are not pinned — binpack scoring makes the fuller
-// nodes the likely landing spots.
+// the same free GPU. Destinations must not rank above the source's capacity
+// tier (rank); on the source's own tier they must be at least as
+// (fractionally) full as the source (equally-full nodes consolidate in one
+// deterministic direction — the planner's source ordering — instead of
+// swapping pods), while a cheaper tier takes the victims however full it is.
+// Destinations must not have been drained earlier in the pass, and are tried
+// cheapest tier first, fullest-first within a tier. Returns nil unless every
+// victim places, in which case the drain is committed to the ledger; the
+// replacements are not pinned — binpack and capacity scoring make the
+// cheaper, fuller nodes the likely landing spots.
 //
 // The simulation covers resources, not placed-pod-dependent predicates:
 // predicates run against live node state, so constraints that react to pods
@@ -614,6 +679,7 @@ func simulateDrain(
 	source *api.NodeInfo,
 	victims []*api.TaskInfo,
 	gpu v1.ResourceName,
+	rank func(*api.NodeInfo) int,
 	ledger *drainLedger,
 	predicate func(*api.TaskInfo, *api.NodeInfo) error,
 ) []gpuFragmentationMove {
@@ -621,8 +687,10 @@ func simulateDrain(
 		return nil
 	}
 	sourceFullness := gpuFullness(source, gpu)
+	sourceRank := rank(source)
 	type candidate struct {
 		node *api.NodeInfo
+		rank int
 		idle *api.Resource
 	}
 	candidates := make([]candidate, 0, len(members))
@@ -630,15 +698,19 @@ func simulateDrain(
 		if dest.Name == source.Name || ledger.drained[dest.Name] {
 			continue
 		}
-		if gpuFullness(dest, gpu) < sourceFullness {
+		destRank := rank(dest)
+		if destRank > sourceRank || (destRank == sourceRank && gpuFullness(dest, gpu) < sourceFullness) {
 			continue
 		}
-		candidates = append(candidates, candidate{node: dest, idle: ledger.idle[dest.Name].Clone()})
+		candidates = append(candidates, candidate{node: dest, rank: destRank, idle: ledger.idle[dest.Name].Clone()})
 	}
 	if len(candidates) == 0 {
 		return nil
 	}
 	sort.Slice(candidates, func(i, j int) bool {
+		if candidates[i].rank != candidates[j].rank {
+			return candidates[i].rank < candidates[j].rank
+		}
 		ui, uj := gpuFullness(candidates[i].node, gpu), gpuFullness(candidates[j].node, gpu)
 		if ui != uj {
 			return ui > uj
@@ -716,13 +788,17 @@ func stampGpuFragmentationNodes(drain gpuFragmentationDrain) error {
 	return nil
 }
 
-// stampGpuFragmentationVictim records the victim PodGroup's eviction count
+// stampGpuFragmentationVictim spends the victim PodGroup's eviction cap
 // before eviction. Failure aborts this victim's eviction so its cap cannot
-// be silently overspent.
+// be silently overspent. A PodGroup of independent replicas has no cap (see
+// movableTask) and is not stamped.
 func stampGpuFragmentationVictim(victim *api.TaskInfo) error {
 	job := Session.Jobs[victim.Job]
 	if job == nil || job.PodGroup == nil {
 		return fmt.Errorf("podgroup for %s/%s not found", victim.Namespace, victim.Name)
+	}
+	if independentReplicas(job) {
+		return nil
 	}
 	pgPatch := []byte(fmt.Sprintf(`{"metadata":{"annotations":{%q:"1"}}}`, groupEvictionAnnotation))
 	if _, err := Session.VCClient().SchedulingV1beta1().PodGroups(job.PodGroup.Namespace).Patch(

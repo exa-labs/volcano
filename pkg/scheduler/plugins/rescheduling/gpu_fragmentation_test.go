@@ -277,6 +277,95 @@ func TestPlanSkipsMultiMemberGang(t *testing.T) {
 	}
 }
 
+// replicaPod builds a GPU pod in the PodGroup group shared with other
+// replicas, started age ago.
+func replicaPod(name, nodeName, group string, gpus int64, age time.Duration) *v1.Pod {
+	pod := inGroup(gpuPod(name, nodeName, gpus, nil, nil, true), group)
+	started := metav1.NewTime(time.Now().Add(-age))
+	pod.Status.StartTime = &started
+	return pod
+}
+
+// replicaSource is a node holding a single-pod workload and one replica of
+// a 3-replica PodGroup with the given minMember and annotations, all
+// replicas started age ago; dest has room for both of the node's pods, and
+// the other replicas run on a full node.
+func replicaSource(t *testing.T, minMember int32, annotations map[string]string, age time.Duration) *fixture {
+	f := newFixture(t)
+	source := f.addNode(gpuNode("source", 8, nil))
+	dest := f.addNode(gpuNode("dest", 8, nil))
+	f.addNode(gpuNode("full", 8, nil))
+	f.placePod(t, source, gpuPod("victim", "source", 1, eligible(), nil, true), 1, "")
+	f.placePod(t, dest, gpuPod("resident", "dest", 3, nil, nil, true), 1, "")
+	f.placeGroup(t, minMember, annotations,
+		replicaPod("web-0", "source", "pg-web", 1, age),
+		replicaPod("web-1", "full", "pg-web", 4, age),
+		replicaPod("web-2", "full", "pg-web", 4, age))
+	return f
+}
+
+// One replica of a PodGroup of independent replicas (a ReplicaSet's shared
+// PodGroup) moves like a single-pod workload instead of pinning its node,
+// and an eviction cap a single-pod rule spent on the shared group does not
+// pin the group's replicas for its lifetime.
+func TestPlanDrainsNodeHoldingAReplicaOfASharedPodGroup(t *testing.T) {
+	for name, annotations := range map[string]map[string]string{
+		"unstamped":   nil,
+		"cap spent":   {groupEvictionAnnotation: "1"},
+		"cap unspent": {groupEvictionAnnotation: "0"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := replicaSource(t, 1, annotations, 2*time.Hour)
+			plans := f.plan(newGpuFragmentationConf(), nil)
+			if len(plans) != 2 {
+				t.Fatalf("expected source drained of both pods, got %+v", plans)
+			}
+			moved := map[string]bool{}
+			for _, plan := range plans {
+				if plan.source != "source" || plan.destination != "dest" {
+					t.Fatalf("unexpected plan: %+v", plan)
+				}
+				moved[plan.victim.Name] = true
+			}
+			if !moved["victim"] || !moved["web-0"] {
+				t.Fatalf("expected victim and web-0 moved, got %v", moved)
+			}
+			if plans[0].victim != f.running[plans[0].victim.Pod.UID] || plans[1].victim != f.running[plans[1].victim.Pod.UID] {
+				t.Fatalf("plan victims must be the session tasks")
+			}
+		})
+	}
+}
+
+// A replica younger than the cooldown is not moved: it may be the
+// replacement an earlier drain created, and its node stays put until it has
+// settled. A replica without a start time is treated as young.
+func TestPlanHoldsYoungReplicaOfASharedPodGroup(t *testing.T) {
+	conf := newGpuFragmentationConf()
+	cooldown := time.Duration(conf.CooldownSeconds) * time.Second
+	if plans := replicaSource(t, 1, nil, cooldown-time.Minute).plan(conf, nil); len(plans) != 0 {
+		t.Fatalf("expected a young replica to pin its node, got %+v", plans)
+	}
+	if plans := replicaSource(t, 1, nil, cooldown+time.Minute).plan(conf, nil); len(plans) != 2 {
+		t.Fatalf("expected a replica past the cooldown to move, got %+v", plans)
+	}
+	f := replicaSource(t, 1, nil, 2*time.Hour)
+	for _, task := range f.jobs["default/pg-web"].Tasks {
+		task.Pod.Status.StartTime = nil
+	}
+	if plans := f.plan(conf, nil); len(plans) != 0 {
+		t.Fatalf("expected a replica without a start time to pin its node, got %+v", plans)
+	}
+}
+
+// A gang (minMember > 1) never moves piecemeal, however many members it
+// has.
+func TestPlanSkipsMultiTaskGang(t *testing.T) {
+	if plans := replicaSource(t, 2, nil, 2*time.Hour).plan(newGpuFragmentationConf(), nil); len(plans) != 0 {
+		t.Fatalf("expected no plans for a gang member, got %+v", plans)
+	}
+}
+
 func TestPlanSkipsSpentEvictionCap(t *testing.T) {
 	f := newFixture(t)
 	source := f.addNode(gpuNode("source", 8, nil))
@@ -598,6 +687,144 @@ func TestPlanCrossPoolIncludesUnlabeledNodesAndRespectsPredicate(t *testing.T) {
 	}
 	if plans := f.plan(conf, veto); len(plans) != 0 {
 		t.Fatalf("expected predicate veto to block cross-pool move, got %d plans", len(plans))
+	}
+}
+
+// tieredNode is an 8-GPU node of the given capacity type ("" leaves it
+// unlabeled) in a pool of its own, so only crossPool drains across it.
+func tieredNode(name, capacityType string) *api.NodeInfo {
+	node := gpuNode(name, 8, nil)
+	node.Node.Labels["karpenter.sh/nodepool"] = "pool-" + name
+	if capacityType != "" {
+		node.Node.Labels[capacityTypeLabel] = capacityType
+	}
+	return node
+}
+
+func crossPoolConf() *gpuFragmentationConf {
+	conf := newGpuFragmentationConf()
+	conf.CrossPool = true
+	return conf
+}
+
+// A drain never moves pods onto a pricier capacity tier, however much
+// fuller it is.
+func TestPlanCrossPoolNeverDrainsOntoAPricierTier(t *testing.T) {
+	for _, tiers := range [][2]string{{"reserved", "spot"}, {"spot", "on-demand"}, {"reserved", "on-demand"}, {"", "spot"}} {
+		t.Run(tiers[0]+"->"+tiers[1], func(t *testing.T) {
+			f := newFixture(t)
+			cheap := f.addNode(tieredNode("cheap", tiers[0]))
+			pricey := f.addNode(tieredNode("pricey", tiers[1]))
+			f.placePod(t, cheap, gpuPod("victim", "cheap", 1, eligible(), nil, true), 1, "")
+			f.placePod(t, pricey, gpuPod("resident", "pricey", 6, optedOut(), nil, true), 1, "")
+
+			if plans := f.plan(crossPoolConf(), nil); len(plans) != 0 {
+				t.Fatalf("expected no drain onto the pricier tier, got %+v", plans)
+			}
+		})
+	}
+}
+
+// A drain onto a cheaper tier needs no fuller destination: an emptier
+// reserved node takes a spot node's pods. Per-pool mode, where fullness is
+// the only order, keeps the old direction.
+func TestPlanCrossPoolDrainsOntoACheaperTierHoweverEmpty(t *testing.T) {
+	build := func(cheapTier string) *fixture {
+		f := newFixture(t)
+		spot := f.addNode(tieredNode("spot", "spot"))
+		cheap := f.addNode(tieredNode("cheap", cheapTier))
+		f.placePod(t, spot, gpuPod("victim", "spot", 3, eligible(), nil, true), 1, "")
+		f.placePod(t, cheap, gpuPod("resident", "cheap", 1, eligible(), nil, true), 1, "")
+		return f
+	}
+	for _, cheapTier := range []string{"reserved", ""} {
+		plans := build(cheapTier).plan(crossPoolConf(), nil)
+		if len(plans) != 1 || plans[0].source != "spot" || plans[0].destination != "cheap" || plans[0].victim.Name != "victim" {
+			t.Fatalf("expected spot drained onto the emptier %q node, got %+v", cheapTier, plans)
+		}
+	}
+
+	f := build("reserved")
+	for _, node := range f.nodes {
+		node.Node.Labels["karpenter.sh/nodepool"] = testPool
+	}
+	plans := f.plan(newGpuFragmentationConf(), nil)
+	if len(plans) != 1 || plans[0].source != "cheap" || plans[0].destination != "spot" {
+		t.Fatalf("expected per-pool mode to drain the emptier node regardless of tier, got %+v", plans)
+	}
+}
+
+// Destinations are tried cheapest tier first and fullest first within a
+// tier; on the source's own tier they must be at least as full as it.
+func TestPlanCrossPoolPrefersCheapestTierThenFullest(t *testing.T) {
+	build := func(victimGpus int64) *fixture {
+		f := newFixture(t)
+		source := f.addNode(tieredNode("source", "spot"))
+		f.placePod(t, source, gpuPod("victim", "source", victimGpus, eligible(), nil, true), 1, "")
+		for name, fill := range map[string]struct {
+			tier string
+			gpus int64
+		}{
+			"spot-fuller":  {"spot", 6},
+			"spot-emptier": {"spot", 1},
+			"reserved-a":   {"reserved", 2},
+			"reserved-b":   {"reserved", 4},
+		} {
+			node := f.addNode(tieredNode(name, fill.tier))
+			f.placePod(t, node, gpuPod(name+"-resident", name, fill.gpus, optedOut(), nil, true), 1, "")
+		}
+		return f
+	}
+
+	plans := build(1).plan(crossPoolConf(), nil)
+	if len(plans) != 1 || plans[0].destination != "reserved-b" {
+		t.Fatalf("expected the fullest reserved node, got %+v", plans)
+	}
+	plans = build(5).plan(crossPoolConf(), nil)
+	if len(plans) != 1 || plans[0].destination != "reserved-a" {
+		t.Fatalf("expected the reserved node with room, got %+v", plans)
+	}
+
+	// Without reserved room the victim stays on its tier, and only on a
+	// node at least as full as the source.
+	f := build(2)
+	for _, name := range []string{"reserved-a", "reserved-b"} {
+		delete(f.nodes, name)
+	}
+	plans = f.plan(crossPoolConf(), nil)
+	if len(plans) != 1 || plans[0].destination != "spot-fuller" {
+		t.Fatalf("expected the fuller spot node, got %+v", plans)
+	}
+	delete(f.nodes, "spot-fuller")
+	if plans := f.plan(crossPoolConf(), nil); len(plans) != 0 {
+		t.Fatalf("expected no drain onto an emptier node of the same tier, got %+v", plans)
+	}
+}
+
+// The pricier tier drains first: under a budget for one drain, a spot node
+// moves onto reserved capacity before an emptier reserved node is
+// consolidated.
+func TestPlanCrossPoolDrainsPricierTierFirst(t *testing.T) {
+	f := newFixture(t)
+	reservedSource := f.addNode(tieredNode("reserved-source", "reserved"))
+	spotSource := f.addNode(tieredNode("spot-source", "spot"))
+	reservedDest := f.addNode(tieredNode("reserved-dest", "reserved"))
+	f.placePod(t, reservedSource, gpuPod("reserved-victim", "reserved-source", 1, eligible(), nil, true), 1, "")
+	f.placePod(t, spotSource, gpuPod("spot-victim", "spot-source", 2, eligible(), nil, true), 1, "")
+	f.placePod(t, reservedDest, gpuPod("resident", "reserved-dest", 5, optedOut(), nil, true), 1, "")
+
+	conf := crossPoolConf()
+	conf.MaxVictims = 1
+	plans := f.plan(conf, nil)
+	if len(plans) != 1 || plans[0].source != "spot-source" || plans[0].destination != "reserved-dest" {
+		t.Fatalf("expected the spot node drained first, got %+v", plans)
+	}
+
+	// Both drain when the budget allows; the spot drain takes reserved-dest
+	// first, the reserved one fits its remaining room.
+	plans = f.plan(crossPoolConf(), nil)
+	if len(plans) != 2 || plans[0].source != "spot-source" || plans[1].source != "reserved-source" {
+		t.Fatalf("expected spot then reserved drained, got %+v", plans)
 	}
 }
 
