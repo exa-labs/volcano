@@ -64,10 +64,14 @@ func (ra *Action) parseArguments(ssn *framework.Session) {
 	ra.evictionCost = evictioncost.ModeOf(arguments[evictioncost.ModeKey])
 	gpu := string(evictioncost.GPUResource)
 	arguments.GetString(&gpu, evictioncost.GPUResourceKey)
+	draClass := api.DefaultDRADeviceClass(v1.ResourceName(gpu))
+	if _, ok := arguments[evictioncost.GPUDRADeviceClassKey]; ok {
+		arguments.GetString(&draClass, evictioncost.GPUDRADeviceClassKey)
+	}
 	defaults := evictioncost.DefaultDefaults()
 	arguments.GetFloat64(&defaults.StartupSeconds, evictioncost.StartupSecondsKey)
 	arguments.GetFloat64(&defaults.TerminationSeconds, evictioncost.TerminationSecondsKey)
-	ra.book = evictioncost.NewBook(ssn.Jobs, v1.ResourceName(gpu), defaults, time.Now())
+	ra.book = evictioncost.NewBookWithDRA(ssn.Jobs, v1.ResourceName(gpu), draClass, defaults, time.Now())
 }
 
 func (ra *Action) Execute(ssn *framework.Session) {

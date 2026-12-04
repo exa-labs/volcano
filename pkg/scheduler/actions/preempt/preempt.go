@@ -148,10 +148,14 @@ func (pmpt *Action) parseArguments(ssn *framework.Session) {
 	pmpt.evictionCost = evictioncost.ModeOf(arguments[evictioncost.ModeKey])
 	gpu := string(evictioncost.GPUResource)
 	arguments.GetString(&gpu, evictioncost.GPUResourceKey)
+	draClass := api.DefaultDRADeviceClass(v1.ResourceName(gpu))
+	if _, ok := arguments[evictioncost.GPUDRADeviceClassKey]; ok {
+		arguments.GetString(&draClass, evictioncost.GPUDRADeviceClassKey)
+	}
 	pmpt.evictionCostDefaults = evictioncost.DefaultDefaults()
 	arguments.GetFloat64(&pmpt.evictionCostDefaults.StartupSeconds, evictioncost.StartupSecondsKey)
 	arguments.GetFloat64(&pmpt.evictionCostDefaults.TerminationSeconds, evictioncost.TerminationSecondsKey)
-	pmpt.book = evictioncost.NewBook(ssn.Jobs, v1.ResourceName(gpu), pmpt.evictionCostDefaults, time.Now())
+	pmpt.book = evictioncost.NewBookWithDRA(ssn.Jobs, v1.ResourceName(gpu), draClass, pmpt.evictionCostDefaults, time.Now())
 	pmpt.ssn = ssn
 }
 

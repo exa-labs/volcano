@@ -64,6 +64,10 @@ const (
 	// ResourceArg restricts scoring to tasks requesting this resource; empty
 	// scores every task.
 	ResourceArg = "capacitycost.resource"
+	// DRADeviceClassArg names the DRA DeviceClass paired with ResourceArg.
+	// When omitted, api.DefaultDRADeviceClass applies; setting "" disables
+	// DRA claim matching.
+	DRADeviceClassArg = "capacitycost.draDeviceClass"
 
 	// DefaultWeight outscores binpack at its production weight (10 × 100),
 	// so a cheaper node always beats a fuller one when both fit.
@@ -150,6 +154,7 @@ type capacityCostPlugin struct {
 	pluginArguments framework.Arguments
 	weight          int
 	resource        v1.ResourceName
+	draDeviceClass  string
 	ranker          *Ranker
 }
 
@@ -165,10 +170,17 @@ func New(arguments framework.Arguments) framework.Plugin {
 	arguments.GetString(&order, OrderArg)
 	arguments.GetInt(&unlabeledRank, UnlabeledRankArg)
 	arguments.GetString(&resource, ResourceArg)
+	resName := v1.ResourceName(resource)
+	draClass := api.DefaultDRADeviceClass(resName)
+	if _, explicit := arguments[DRADeviceClassArg]; explicit {
+		draClass = ""
+		arguments.GetString(&draClass, DRADeviceClassArg)
+	}
 	return &capacityCostPlugin{
 		pluginArguments: arguments,
 		weight:          weight,
-		resource:        v1.ResourceName(resource),
+		resource:        resName,
+		draDeviceClass:  draClass,
 		ranker:          NewRanker(labelKey, order, unlabeledRank),
 	}
 }
@@ -182,7 +194,7 @@ func (p *capacityCostPlugin) scores(task *api.TaskInfo) bool {
 	if p.resource == "" {
 		return true
 	}
-	return task.Resreq.Get(p.resource) > 0 || task.InitResreq.Get(p.resource) > 0
+	return api.TaskMaxResourceRequest(task, p.resource, p.draDeviceClass) > 0
 }
 
 func (p *capacityCostPlugin) OnSessionOpen(ssn *framework.Session) {

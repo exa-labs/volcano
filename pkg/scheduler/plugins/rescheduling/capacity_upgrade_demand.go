@@ -54,6 +54,7 @@ type upgradeDemand struct {
 	// predicate probes whether the preemptor may run on a node at all.
 	predicate capacityUpgradePredicate
 	gpu       v1.ResourceName
+	draClass  string
 	// reclaims caches, per preemptor and node, whether the preemptor could
 	// be pipelined onto the node; node state does not change within a pass.
 	reclaims map[string]bool
@@ -69,7 +70,18 @@ func newUpgradeDemand(
 	victims func(preemptor *api.TaskInfo, preemptees []*api.TaskInfo) []*api.TaskInfo,
 	predicate capacityUpgradePredicate,
 ) *upgradeDemand {
-	demand := &upgradeDemand{jobs: jobs, victims: victims, predicate: predicate, gpu: gpu, reclaims: map[string]bool{}}
+	return newUpgradeDemandWithDRA(jobs, gpu, api.DefaultDRADeviceClass(gpu), starving, victims, predicate)
+}
+
+func newUpgradeDemandWithDRA(
+	jobs map[api.JobID]*api.JobInfo,
+	gpu v1.ResourceName,
+	draClass string,
+	starving func(job *api.JobInfo) bool,
+	victims func(preemptor *api.TaskInfo, preemptees []*api.TaskInfo) []*api.TaskInfo,
+	predicate capacityUpgradePredicate,
+) *upgradeDemand {
+	demand := &upgradeDemand{jobs: jobs, victims: victims, predicate: predicate, gpu: gpu, draClass: draClass, reclaims: map[string]bool{}}
 	for _, job := range jobs {
 		if job.IsPending() || len(job.TaskStatusIndex[api.Pending]) == 0 {
 			continue
@@ -84,10 +96,10 @@ func newUpgradeDemand(
 		}
 		sort.Slice(pending, func(i, j int) bool { return pending[i].Name < pending[j].Name })
 		for _, task := range pending {
-			if task.Pod == nil || task.InitResreq.Get(gpu) <= 0 {
+			if task.Pod == nil || api.TaskInitResourceRequest(task, gpu, draClass) <= 0 {
 				continue
 			}
-			key := task.InitResreq.String()
+			key := task.InitResreq.String() + "|" + draRequestKey(task.DRAResreq)
 			if requests[key] {
 				continue
 			}
@@ -134,11 +146,11 @@ func (d *upgradeDemand) reclaim(preemptor *api.TaskInfo, node *api.NodeInfo) boo
 }
 
 func (d *upgradeDemand) fits(preemptor *api.TaskInfo, node *api.NodeInfo) bool {
-	if preemptor.InitResreq.Get(d.gpu) > node.Allocatable.Get(d.gpu) {
+	if api.TaskInitResourceRequest(preemptor, d.gpu, d.draClass) > node.EffectiveResourceAccounting(d.gpu, d.draClass).Allocatable {
 		return false
 	}
 	job := d.jobs[preemptor.Job]
-	room := node.FutureIdle()
+	room, draRoom := nodeFutureIdleWithDRA(node)
 	preemptees := make([]*api.TaskInfo, 0, len(node.Tasks))
 	for _, task := range node.Tasks {
 		if !api.PreemptableStatus(task.Status) || !task.Preemptable || task.Job == preemptor.Job {
@@ -152,10 +164,13 @@ func (d *upgradeDemand) fits(preemptor *api.TaskInfo, node *api.NodeInfo) bool {
 	}
 	if d.victims != nil {
 		for _, victim := range d.victims(preemptor, preemptees) {
-			room.Add(node.Releasable(victim))
+			if len(victim.DRAResreq) > 0 && draRoom == nil {
+				draRoom = map[string]int64{}
+			}
+			releaseIntoIdle(node, room, draRoom, victim, d.gpu, d.draClass)
 		}
 	}
-	if !preemptor.InitResreq.LessEqual(room, api.Zero) {
+	if !resourcesFitNode(node, preemptor.InitResreq, preemptor.DRAResreq, room, draRoom, d.gpu, d.draClass) {
 		return false
 	}
 	// Pending gang members pin each other through pod affinity that no
@@ -166,13 +181,17 @@ func (d *upgradeDemand) fits(preemptor *api.TaskInfo, node *api.NodeInfo) bool {
 // sessionDemand builds the pendingDemand from the live session: preempt's
 // job gates, the session's Preemptable chain and the planner's predicate.
 func sessionDemand(gpu v1.ResourceName, predicate capacityUpgradePredicate) *upgradeDemand {
+	return sessionDemandWithDRA(gpu, api.DefaultDRADeviceClass(gpu), predicate)
+}
+
+func sessionDemandWithDRA(gpu v1.ResourceName, draClass string, predicate capacityUpgradePredicate) *upgradeDemand {
 	starving := func(job *api.JobInfo) bool {
 		if vr := Session.JobValid(job); vr != nil && !vr.Pass {
 			return false
 		}
 		return Session.JobStarving(job)
 	}
-	return newUpgradeDemand(Session.Jobs, gpu, starving, Session.Preemptable, predicate)
+	return newUpgradeDemandWithDRA(Session.Jobs, gpu, draClass, starving, Session.Preemptable, predicate)
 }
 
 // demandGuard applies a pendingDemand to one candidate's placement, caching

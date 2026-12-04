@@ -122,10 +122,12 @@ func (rp *reschedulingPlugin) OnSessionOpen(ssn *framework.Session) {
 				nodeOrderFns = append(nodeOrderFns, gpuFragmentationNodeOrderFn(conf))
 			}
 		case CapacityUpgradeStrategy:
-			gpu := v1.ResourceName(loadCapacityUpgradeConf().GpuResource)
+			conf := loadCapacityUpgradeConf()
+			gpu := v1.ResourceName(conf.GpuResource)
+			draClass := conf.gpuDraDeviceClass()
 			idx := capacityUpgradeSessionIndex()
-			ssn.AddPredicateFn(rp.Name(), capacityUpgradePredicateFn(idx, gpu))
-			nodeOrderFns = append(nodeOrderFns, capacityUpgradeNodeOrderFn(idx, gpu))
+			ssn.AddPredicateFn(rp.Name(), capacityUpgradePredicateFnWithDRA(idx, gpu, draClass))
+			nodeOrderFns = append(nodeOrderFns, capacityUpgradeNodeOrderFnWithDRA(idx, gpu, draClass))
 			everySessionVictimFns = append(everySessionVictimFns, victimsFnForCapacityUpgradeMoves)
 		}
 	}

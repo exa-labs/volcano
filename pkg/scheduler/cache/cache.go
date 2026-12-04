@@ -223,6 +223,9 @@ type SchedulerCache struct {
 	draExtendedResourceEnabled atomic.Bool
 	// draExtendedResourceState is what that accounting keeps between snapshots.
 	draExtendedResourceState *draExtendedResourceState
+	// draDeviceClassesState caches DeviceClass selector matches for per-node
+	// DRA DeviceClass inventory accounting between snapshots.
+	draDeviceClassesState *draDeviceClassesState
 }
 
 type multiSchedulerInfo struct {
@@ -1669,6 +1672,7 @@ func (sc *SchedulerCache) Snapshot() *schedulingapi.ClusterInfo {
 	copy(snapshot.NodeList, sc.NodeList)
 	snapshot.NodesInShard = sc.InUseNodesInShard.Clone()
 	sc.refreshDRAExtendedResources()
+	sc.refreshDRADeviceClasses()
 	for _, value := range sc.Nodes {
 		value.RefreshNumaSchedulerInfoByCrd()
 	}
@@ -2118,14 +2122,16 @@ func addDRAResource(dst map[string]*schedulingapi.DRAResource, deviceClass strin
 	}
 }
 
-// buildTaskDRAInfo builds aggregated and per-claim DRA resource requests from Pod ResourceClaims.
-func (sc *SchedulerCache) buildTaskDRAInfo(pod *v1.Pod) (map[string]*schedulingapi.DRAResource, map[string]map[string]*schedulingapi.DRAResource, []string, error) {
+// buildTaskDRAInfo builds aggregated, per-claim, and opaque-claim DRA metadata from Pod ResourceClaims.
+func (sc *SchedulerCache) buildTaskDRAInfo(pod *v1.Pod) (map[string]*schedulingapi.DRAResource, map[string]map[string]*schedulingapi.DRAResource, []string, map[string]bool, error) {
 	if !utilfeature.DefaultFeatureGate.Enabled(kubefeatures.DynamicResourceAllocation) || len(pod.Spec.ResourceClaims) == 0 || sc.resourceClaimCache == nil {
-		return nil, nil, nil, nil
+		return nil, nil, nil, nil, nil
 	}
 
 	result := make(map[string]*schedulingapi.DRAResource)
 	claimResources := make(map[string]map[string]*schedulingapi.DRAResource)
+	opaqueClaims := make(map[string]bool)
+	seenClaims := make(map[string]bool)
 	consumableCapacityEnabled := utilfeature.DefaultFeatureGate.Enabled(kubefeatures.DRAConsumableCapacity)
 
 	for _, podClaim := range pod.Spec.ResourceClaims {
@@ -2133,56 +2139,74 @@ func (sc *SchedulerCache) buildTaskDRAInfo(pod *v1.Pod) (map[string]*schedulinga
 		claimName := resolvePodClaimName(pod, podClaim)
 		if claimName == "" {
 			if templateClaim {
-				return nil, nil, nil, &pendingDRAResourceClaimError{
+				return nil, nil, nil, nil, &pendingDRAResourceClaimError{
 					err: fmt.Errorf("ResourceClaim for pod claim %s in pod %s/%s is not resolved yet", podClaim.Name, pod.Namespace, pod.Name),
 				}
 			}
-			return nil, nil, nil, fmt.Errorf("failed to resolve ResourceClaim name for pod claim %s in pod %s/%s", podClaim.Name, pod.Namespace, pod.Name)
+			return nil, nil, nil, nil, fmt.Errorf("failed to resolve ResourceClaim name for pod claim %s in pod %s/%s", podClaim.Name, pod.Namespace, pod.Name)
 		}
 		claimKey := pod.Namespace + "/" + claimName
-		if _, exists := claimResources[claimKey]; exists {
+		if seenClaims[claimKey] {
 			continue
 		}
+		seenClaims[claimKey] = true
 
 		obj, err := sc.resourceClaimCache.Get(claimKey)
 		if err != nil || obj == nil {
 			if templateClaim {
 				if err != nil {
-					return nil, nil, nil, &pendingDRAResourceClaimError{
+					return nil, nil, nil, nil, &pendingDRAResourceClaimError{
 						err: fmt.Errorf("ResourceClaim %s for pod %s/%s is not synced yet: %w", claimKey, pod.Namespace, pod.Name, err),
 					}
 				}
-				return nil, nil, nil, &pendingDRAResourceClaimError{
+				return nil, nil, nil, nil, &pendingDRAResourceClaimError{
 					err: fmt.Errorf("ResourceClaim %s for pod %s/%s is not synced yet", claimKey, pod.Namespace, pod.Name),
 				}
 			}
 			if err != nil {
-				return nil, nil, nil, fmt.Errorf("failed to get ResourceClaim %s: %w", claimKey, err)
+				return nil, nil, nil, nil, fmt.Errorf("failed to get ResourceClaim %s: %w", claimKey, err)
 			}
-			return nil, nil, nil, fmt.Errorf("failed to get ResourceClaim %s: cache returned nil object", claimKey)
+			return nil, nil, nil, nil, fmt.Errorf("failed to get ResourceClaim %s: cache returned nil object", claimKey)
 		}
 		claim, ok := obj.(*resourcev1.ResourceClaim)
 		if !ok {
-			return nil, nil, nil, fmt.Errorf("ResourceClaim cache entry %s has unexpected type %T", claimKey, obj)
+			return nil, nil, nil, nil, fmt.Errorf("ResourceClaim cache entry %s has unexpected type %T", claimKey, obj)
 		}
 
+		if len(claim.Spec.Devices.Constraints) > 0 {
+			opaqueClaims[claimKey] = true
+		}
 		perClaim := make(map[string]*schedulingapi.DRAResource)
 		for _, req := range claim.Spec.Devices.Requests {
 			if req.FirstAvailable != nil {
+				opaqueClaims[claimKey] = true
 				klog.Warningf("ResourceClaim %s uses FirstAvailable; DRA quota tracking is skipped for request %s", claimKey, req.Name)
 				continue
 			}
 			// Check Exactly field
 			if req.Exactly == nil {
+				opaqueClaims[claimKey] = true
+				continue
+			}
+			if req.Exactly.AdminAccess != nil && *req.Exactly.AdminAccess {
+				// AdminAccess relaxes exclusivity but the device class/selectors
+				// still constrain placement, so mark the claim opaque for
+				// count-only rescheduling simulations while keeping demand at 0.
+				opaqueClaims[claimKey] = true
 				continue
 			}
 			if req.Exactly.AllocationMode == resourcev1.DeviceAllocationModeAll {
+				opaqueClaims[claimKey] = true
 				klog.Warningf("ResourceClaim %s uses allocationMode=All; DRA quota tracking is skipped for request %s", claimKey, req.Name)
 				continue
 			}
 			deviceClass := req.Exactly.DeviceClassName
 			if deviceClass == "" {
+				opaqueClaims[claimKey] = true
 				continue
+			}
+			if len(req.Exactly.Selectors) > 0 || (req.Exactly.Capacity != nil && len(req.Exactly.Capacity.Requests) > 0) {
+				opaqueClaims[claimKey] = true
 			}
 
 			count := req.Exactly.Count
@@ -2206,8 +2230,11 @@ func (sc *SchedulerCache) buildTaskDRAInfo(pod *v1.Pod) (map[string]*schedulinga
 		}
 	}
 
+	if len(opaqueClaims) == 0 {
+		opaqueClaims = nil
+	}
 	if len(claimResources) == 0 {
-		return nil, nil, nil, nil
+		return nil, nil, nil, opaqueClaims, nil
 	}
 	claimKeys := make([]string, 0, len(claimResources))
 	for claimKey := range claimResources {
@@ -2218,5 +2245,5 @@ func (sc *SchedulerCache) buildTaskDRAInfo(pod *v1.Pod) (map[string]*schedulinga
 	if len(result) == 0 {
 		result = nil
 	}
-	return result, claimResources, claimKeys, nil
+	return result, claimResources, claimKeys, opaqueClaims, nil
 }

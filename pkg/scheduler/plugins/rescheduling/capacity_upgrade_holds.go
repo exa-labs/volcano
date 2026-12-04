@@ -97,6 +97,13 @@ type capacityHold struct {
 	Identity map[string]string `json:"identity"`
 	// Gpus is the GPU count reserved on this node.
 	Gpus float64 `json:"gpus"`
+	// ScalarGpus, when set (on holds carrying DRACounts), records the exact
+	// scalar GPU count reserved by the producer so consumers with a different
+	// DRA DeviceClass pairing never misinterpret Gpus - DRACounts[class].
+	ScalarGpus *float64 `json:"scalarGpus,omitempty"`
+	// DRACounts maps each DRA DeviceClass name to the explicit ResourceClaim
+	// device count reserved on this node (empty for scalar GPU holds).
+	DRACounts map[string]int64 `json:"draCounts,omitempty"`
 	// Priority is the mover's priority; the successor must not be outbid.
 	Priority int32 `json:"priority"`
 	// Moves is the mover PodGroup's move count including this move; it is
@@ -235,7 +242,7 @@ func decodeHolds(raw string) ([]capacityHold, error) {
 		return nil, err
 	}
 	for _, hold := range holds {
-		if hold.Move == "" || hold.Group == "" || hold.Gpus <= 0 || len(hold.Nodes) == 0 || len(hold.Movers) == 0 {
+		if hold.Move == "" || hold.Group == "" || hold.Gpus <= 0 || (hold.ScalarGpus != nil && *hold.ScalarGpus < 0) || len(hold.Nodes) == 0 || len(hold.Movers) == 0 {
 			return nil, fmt.Errorf("fragment for move %q missing move, group, gpus, nodes or movers", hold.Move)
 		}
 	}
@@ -314,6 +321,61 @@ func (idx *capacityUpgradeIndex) outstanding(node string) float64 {
 	total := 0.0
 	for _, hold := range idx.holds[node] {
 		total += hold.Gpus * gpuMilli
+	}
+	return total
+}
+
+// scalarGPUs returns the hold's scalar GPU reservation in scheduler units.
+// When ScalarGpus was persisted by the producer it is authoritative regardless
+// of the consumer's DRA DeviceClass pairing; otherwise (pure scalar holds or
+// holds written before ScalarGpus existed) it falls back to Gpus minus the
+// paired DeviceClass count.
+func (h capacityHold) scalarGPUs(fallbackDraClass string) float64 {
+	if h.ScalarGpus != nil {
+		return max(*h.ScalarGpus, 0) * gpuMilli
+	}
+	draGPUs := 0.0
+	if fallbackDraClass != "" {
+		draGPUs = float64(h.DRACounts[fallbackDraClass]) * gpuMilli
+	}
+	return max(h.Gpus*gpuMilli-draGPUs, 0)
+}
+
+// outstandingScalar is the scalar GPU quantity (scheduler units) held on a
+// node, honoring producer-recorded ScalarGpus when present.
+func (idx *capacityUpgradeIndex) outstandingScalar(node string, draClass string) float64 {
+	total := 0.0
+	for _, hold := range idx.holds[node] {
+		total += hold.scalarGPUs(draClass)
+	}
+	return total
+}
+
+// outstandingDRA returns the total explicit DRA device counts held on node
+// across all moves in flight, keyed by DeviceClass.
+func (idx *capacityUpgradeIndex) outstandingDRA(node string) map[string]int64 {
+	var out map[string]int64
+	for _, hold := range idx.holds[node] {
+		for class, count := range hold.DRACounts {
+			if count <= 0 {
+				continue
+			}
+			if out == nil {
+				out = map[string]int64{}
+			}
+			out[class] += count
+		}
+	}
+	return out
+}
+
+func (idx *capacityUpgradeIndex) outstandingDRAClass(node, class string) int64 {
+	if class == "" {
+		return 0
+	}
+	var total int64
+	for _, hold := range idx.holds[node] {
+		total += hold.DRACounts[class]
 	}
 	return total
 }
@@ -466,9 +528,14 @@ func groupIdentity(members []*api.TaskInfo, identitySets [][]string) (map[string
 	return identity, identity != nil
 }
 
-// taskGpu is the GPU quantity (scheduler units) a task occupies or requests.
+// taskGpu is the GPU quantity (scheduler units) a task occupies or requests,
+// including its default paired DRA DeviceClass.
 func taskGpu(task *api.TaskInfo, gpu v1.ResourceName) float64 {
-	return taskGpuNeed(task, gpu).Get(gpu)
+	return taskGpuWithDRA(task, gpu, api.DefaultDRADeviceClass(gpu))
+}
+
+func taskGpuWithDRA(task *api.TaskInfo, gpu v1.ResourceName, draClass string) float64 {
+	return api.TaskMaxResourceRequest(task, gpu, draClass)
 }
 
 // releasableGpu is the GPU quantity the node gets back once the task leaves
@@ -476,8 +543,16 @@ func taskGpu(task *api.TaskInfo, gpu v1.ResourceName) float64 {
 // extended resource request off (NodeInfo.Releasable). On a node whose GPUs a
 // device plugin reports, it is taskGpu.
 func releasableGpu(node *api.NodeInfo, task *api.TaskInfo, gpu v1.ResourceName) float64 {
-	unusable := task.Resreq.Get(gpu) - node.Releasable(task).Get(gpu)
-	return max(taskGpu(task, gpu)-unusable, 0)
+	return releasableGpuWithDRA(node, task, gpu, api.DefaultDRADeviceClass(gpu))
+}
+
+func releasableGpuWithDRA(node *api.NodeInfo, task *api.TaskInfo, gpu v1.ResourceName, draClass string) float64 {
+	scalarUnusable := task.Resreq.Get(gpu) - node.Releasable(task).Get(gpu)
+	scalarReleasable := max(taskGpuNeed(task, gpu).Get(gpu)-scalarUnusable, 0)
+	if draClass == "" {
+		return scalarReleasable
+	}
+	return scalarReleasable + float64(node.EffectiveDRAReleasable(task, draClass))*gpuMilli
 }
 
 // isProbe reports whether the task is one of the planner's fit probes.
@@ -500,29 +575,142 @@ func isProbe(task *api.TaskInfo) bool {
 // Rejections are UnschedulableAndUnresolvable so preempt cannot route around
 // them by evicting more pods.
 func capacityUpgradePredicateFn(idx *capacityUpgradeIndex, gpu v1.ResourceName) api.PredicateFn {
+	return capacityUpgradePredicateFnWithDRA(idx, gpu, api.DefaultDRADeviceClass(gpu))
+}
+
+func capacityUpgradePredicateFnWithDRA(idx *capacityUpgradeIndex, gpu v1.ResourceName, draClass string) api.PredicateFn {
 	return func(task *api.TaskInfo, node *api.NodeInfo) error {
-		if task.Pod == nil || isProbe(task) {
+		if task.Pod == nil || node == nil || isProbe(task) {
 			return nil
 		}
-		need := task.InitResreq.Get(gpu)
-		if need <= 0 {
+		drained := idx.drained(node.Name)
+		hasHolds := idx.outstanding(node.Name) > 0 || len(idx.outstandingDRA(node.Name)) > 0
+		if !drained && !hasHolds {
 			return nil
 		}
-		if idx.drained(node.Name) {
-			idle := node.Idle.Get(gpu) - node.Pipelined.Get(gpu)
-			if need > idle {
+
+		aliasedClasses := make(map[string]bool, len(node.DRAExtendedResources))
+		for _, ext := range node.DRAExtendedResources {
+			if ext.DeviceClass != "" {
+				aliasedClasses[ext.DeviceClass] = true
+			}
+		}
+
+		if drained {
+			if hasUnknownDRAClaim(task) && (len(node.DRADeviceClasses) > 0 || len(node.DRAExtendedResources) > 0) {
 				return api.NewFitErrWithStatus(task, node, &api.Status{
 					Code:   api.UnschedulableAndUnresolvable,
-					Reason: fmt.Sprintf("capacityUpgrade: node is draining, %v GPUs idle", idle/gpuMilli),
+					Reason: "capacityUpgrade: node is draining, opaque or unresolved DRA claim cannot be verified against idle capacity",
+				})
+			}
+			for res, ext := range node.DRAExtendedResources {
+				if ext.DeviceClass == "" {
+					continue
+				}
+				jointNeed := task.InitResreq.Get(res) + float64(api.TaskDRACount(task, ext.DeviceClass))*gpuMilli
+				if jointNeed <= 0 {
+					continue
+				}
+				acct := node.EffectiveResourceAccounting(res, ext.DeviceClass)
+				idle := acct.Idle - acct.Pipelined
+				if jointNeed > idle {
+					return api.NewFitErrWithStatus(task, node, &api.Status{
+						Code:   api.UnschedulableAndUnresolvable,
+						Reason: fmt.Sprintf("capacityUpgrade: node is draining, %v %s idle", idle/gpuMilli, res),
+					})
+				}
+			}
+			if _, gpuAliased := node.DRAExtendedResources[gpu]; !gpuAliased {
+				if scalarNeed := task.InitResreq.Get(gpu); scalarNeed > 0 {
+					idle := node.Idle.Get(gpu) - node.Pipelined.Get(gpu)
+					if scalarNeed > idle {
+						return api.NewFitErrWithStatus(task, node, &api.Status{
+							Code:   api.UnschedulableAndUnresolvable,
+							Reason: fmt.Sprintf("capacityUpgrade: node is draining, %v GPUs idle", idle/gpuMilli),
+						})
+					}
+				}
+			}
+			for class, req := range task.DRAResreq {
+				if req == nil || req.Count <= 0 || aliasedClasses[class] {
+					continue
+				}
+				_, _, dIdle, _, dPipe := node.EffectiveDRAClassAccounting(class)
+				if req.Count > dIdle-dPipe {
+					return api.NewFitErrWithStatus(task, node, &api.Status{
+						Code:   api.UnschedulableAndUnresolvable,
+						Reason: fmt.Sprintf("capacityUpgrade: node is draining, %d %s devices idle", dIdle-dPipe, class),
+					})
+				}
+			}
+		}
+
+		if !hasHolds || idx.claimant(node.Name, task) {
+			return nil
+		}
+
+		if hasUnknownDRAClaim(task) {
+			gpuExt, gpuExtendedAliased := node.DRAExtendedResources[gpu]
+			if len(idx.outstandingDRA(node.Name)) > 0 || (gpuExtendedAliased && gpuExt.DeviceClass != "" && idx.outstanding(node.Name) > 0) {
+				return api.NewFitErrWithStatus(task, node, &api.Status{
+					Code:   api.UnschedulableAndUnresolvable,
+					Reason: "capacityUpgrade: opaque or unresolved DRA claim cannot bypass held capacity",
 				})
 			}
 		}
-		if outstanding := idx.outstanding(node.Name); outstanding > 0 && !idx.claimant(node.Name, task) {
-			free := node.FutureIdle().Get(gpu) - outstanding
-			if need > free {
+
+		// Check every KEP-5004 aliased resource (primary GPU and secondary
+		// resources such as NICs) with reconciled scalar+DRA occupancy so a
+		// scalar-only, DRA-only, or mixed bystander cannot consume held devices.
+		for res, ext := range node.DRAExtendedResources {
+			if ext.DeviceClass == "" {
+				continue
+			}
+			heldMilli := float64(idx.outstandingDRAClass(node.Name, ext.DeviceClass)) * gpuMilli
+			if res == gpu {
+				heldMilli += idx.outstandingScalar(node.Name, draClass)
+			}
+			if heldMilli <= 0 {
+				continue
+			}
+			jointNeed := task.InitResreq.Get(res) + float64(api.TaskDRACount(task, ext.DeviceClass))*gpuMilli
+			if jointNeed <= 0 {
+				continue
+			}
+			acct := node.EffectiveResourceAccounting(res, ext.DeviceClass)
+			if jointNeed > acct.FutureIdle()-heldMilli {
 				return api.NewFitErrWithStatus(task, node, &api.Status{
 					Code:   api.UnschedulableAndUnresolvable,
-					Reason: fmt.Sprintf("capacityUpgrade: %v GPUs held for a capacity upgrade", outstanding/gpuMilli),
+					Reason: fmt.Sprintf("capacityUpgrade: %v %s held for a capacity upgrade", heldMilli/gpuMilli, res),
+				})
+			}
+		}
+
+		if _, gpuAliased := node.DRAExtendedResources[gpu]; !gpuAliased {
+			if scalarNeed := task.InitResreq.Get(gpu); scalarNeed > 0 {
+				if outstanding := idx.outstandingScalar(node.Name, draClass); outstanding > 0 {
+					if scalarNeed > node.FutureIdle().Get(gpu)-outstanding {
+						return api.NewFitErrWithStatus(task, node, &api.Status{
+							Code:   api.UnschedulableAndUnresolvable,
+							Reason: fmt.Sprintf("capacityUpgrade: %v GPUs held for a capacity upgrade", outstanding/gpuMilli),
+						})
+					}
+				}
+			}
+		}
+		for class, req := range task.DRAResreq {
+			if req == nil || req.Count <= 0 || aliasedClasses[class] {
+				continue
+			}
+			held := idx.outstandingDRAClass(node.Name, class)
+			if held <= 0 {
+				continue
+			}
+			_, _, dIdle, dRel, dPipe := node.EffectiveDRAClassAccounting(class)
+			if req.Count > (dIdle+dRel-dPipe)-held {
+				return api.NewFitErrWithStatus(task, node, &api.Status{
+					Code:   api.UnschedulableAndUnresolvable,
+					Reason: fmt.Sprintf("capacityUpgrade: %d %s devices held for a capacity upgrade", held, class),
 				})
 			}
 		}
@@ -540,8 +728,12 @@ const heldNodePreference = float64(100000)
 // capacityUpgradeNodeOrderFn steers a hold's claimant onto the nodes
 // holding for it.
 func capacityUpgradeNodeOrderFn(idx *capacityUpgradeIndex, gpu v1.ResourceName) api.NodeOrderFn {
+	return capacityUpgradeNodeOrderFnWithDRA(idx, gpu, api.DefaultDRADeviceClass(gpu))
+}
+
+func capacityUpgradeNodeOrderFnWithDRA(idx *capacityUpgradeIndex, gpu v1.ResourceName, draClass string) api.NodeOrderFn {
 	return func(task *api.TaskInfo, node *api.NodeInfo) (float64, error) {
-		if task.Pod == nil || task.InitResreq.Get(gpu) <= 0 {
+		if task.Pod == nil || api.TaskInitResourceRequest(task, gpu, draClass) <= 0 {
 			return 0, nil
 		}
 		if idx.claimant(node.Name, task) {
@@ -603,6 +795,7 @@ func advanceCapacityUpgradeMoves(
 	predicate capacityUpgradePredicate,
 ) []moveStep {
 	gpu := v1.ResourceName(conf.GpuResource)
+	draClass := conf.gpuDraDeviceClass()
 	ttl := time.Duration(conf.HoldTTLSeconds) * time.Second
 	steps := make([]moveStep, 0)
 
@@ -680,7 +873,7 @@ func advanceCapacityUpgradeMoves(
 					if !holdMatches(fragment, task) || !placedStatus(task.Status) {
 						continue
 					}
-					got += taskGpu(task, gpu)
+					got += taskGpuWithDRA(task, gpu, draClass)
 					if job := jobs[task.Job]; job != nil && job.PodGroup != nil {
 						successors[task.Job] = job
 					}
@@ -733,15 +926,15 @@ func advanceCapacityUpgradeMoves(
 			steps = append(steps, step)
 			continue
 		}
-		if !targetsIdle(idx, move, nodes, movers, gpu) {
-			if displaced := displacedToEvict(idx, move, nodes, jobs, movers, gpu, displacedCost(conf, jobs, now)); len(displaced) > 0 && moversFit(move, nodes, movers, predicate) {
+		if !targetsIdle(idx, move, nodes, movers, gpu, draClass) {
+			if displaced := displacedToEvict(idx, move, nodes, jobs, movers, gpu, draClass, displacedCost(conf, jobs, now)); len(displaced) > 0 && moversFit(move, nodes, movers, moveDisplacedTasks(move, nodes), gpu, draClass, predicate) {
 				step.displaced = displaced
 				step.outcome, step.reason = "displacing", "making room on held capacity"
 				steps = append(steps, step)
 			}
 			continue
 		}
-		if !moversFit(move, nodes, movers, predicate) {
+		if !moversFit(move, nodes, movers, nil, gpu, draClass, predicate) {
 			continue
 		}
 
@@ -900,12 +1093,50 @@ func placedStatus(status api.TaskStatus) bool {
 	return false
 }
 
-// targetsIdle reports whether every target node's idle GPUs (plus the GPUs
-// of this move's own movers running there, which the eviction frees) cover
-// everything held on it.
-func targetsIdle(idx *capacityUpgradeIndex, move *capacityUpgradeMove, nodes map[string]*api.NodeInfo, movers []*api.TaskInfo, gpu v1.ResourceName) bool {
+// holdCoveredByIdle reports whether a node's reconciled scalar and per-class
+// DRA idle buckets cover every GPU and DRA DeviceClass held on it.
+func holdCoveredByIdle(node *api.NodeInfo, idle *api.Resource, draIdle map[string]int64, idx *capacityUpgradeIndex, gpu v1.ResourceName, draClass string) bool {
+	if ext, ok := node.DRAExtendedResources[gpu]; ok && ext.DeviceClass != "" {
+		// Reconcile scalar GPU holds and explicit DRA holds targeting the
+		// node's actual KEP-5004 GPU DeviceClass together regardless of the
+		// configured draClass pairing (handles opt-out "" and custom classes).
+		jointHeld := idx.outstandingScalar(node.Name, draClass) + float64(idx.outstandingDRAClass(node.Name, ext.DeviceClass))*gpuMilli
+		if draClass == ext.DeviceClass {
+			jointHeld = max(jointHeld, idx.outstanding(node.Name))
+		}
+		if idle.Get(gpu) < jointHeld {
+			return false
+		}
+	} else if scalarOut := idx.outstandingScalar(node.Name, draClass); scalarOut > 0 {
+		if idle.Get(gpu) < scalarOut {
+			return false
+		}
+	}
+	for class, need := range idx.outstandingDRA(node.Name) {
+		if need > 0 && draIdle[class] < need {
+			return false
+		}
+	}
+	return true
+}
+
+// targetsIdle reports whether every target node's alias-reconciled idle GPUs
+// and held DRA DeviceClasses (plus what this move's own movers running there
+// will free) cover everything held on it, keeping unlike pools separate unless
+// aliased via KEP-5004.
+func targetsIdle(idx *capacityUpgradeIndex, move *capacityUpgradeMove, nodes map[string]*api.NodeInfo, movers []*api.TaskInfo, gpu v1.ResourceName, draClass string) bool {
 	for _, name := range move.hold.Nodes {
-		if nodes[name].Idle.Get(gpu)+moversGpu(movers, nodes[name], gpu) < idx.outstanding(name) {
+		node := nodes[name]
+		idle, draIdle := nodeIdleWithDRA(node)
+		for _, mover := range movers {
+			if mover.NodeName == name {
+				if len(mover.DRAResreq) > 0 && draIdle == nil {
+					draIdle = map[string]int64{}
+				}
+				releaseIntoIdle(node, idle, draIdle, mover, gpu, draClass)
+			}
+		}
+		if !holdCoveredByIdle(node, idle, draIdle, idx, gpu, draClass) {
 			return false
 		}
 	}
@@ -915,24 +1146,28 @@ func targetsIdle(idx *capacityUpgradeIndex, move *capacityUpgradeMove, nodes map
 // moversGpu is the GPU quantity the movers give back on the node once they
 // leave it.
 func moversGpu(movers []*api.TaskInfo, node *api.NodeInfo, gpu v1.ResourceName) float64 {
+	return moversGpuWithDRA(movers, node, gpu, api.DefaultDRADeviceClass(gpu))
+}
+
+func moversGpuWithDRA(movers []*api.TaskInfo, node *api.NodeInfo, gpu v1.ResourceName, draClass string) float64 {
 	total := 0.0
 	for _, mover := range movers {
 		if mover.NodeName == node.Name {
-			total += releasableGpu(node, mover, gpu)
+			total += releasableGpuWithDRA(node, mover, gpu, draClass)
 		}
 	}
 	return total
 }
 
 // displacedToEvict returns the pods the move still has to evict from its
-// target nodes. A node whose future-idle GPUs (idle or terminating, plus
-// the move's own movers there) already cover everything held on it needs
-// nothing more: its displaced pods are on their way out, or the room came
-// from elsewhere and they stay. On any other node the fragment's displaced
-// pods that are still running are evicted, by name, until the node is
-// covered. The tasks returned are the jobs' (the session's), not the
-// node-local clones. A non-nil cost evicts the cheapest first; otherwise
-// pods go by name.
+// target nodes. A node whose alias-reconciled future-idle GPUs and held DRA
+// DeviceClasses (idle or terminating, plus the move's own movers there)
+// already cover everything held on it needs nothing more: its displaced pods
+// are on their way out, or the room came from elsewhere and they stay. On any
+// other node the fragment's displaced pods that are still running are evicted
+// until the node is covered. The tasks returned are the jobs' (the session's),
+// not the node-local clones. A non-nil cost evicts the cheapest first;
+// otherwise pods go by name.
 func displacedToEvict(
 	idx *capacityUpgradeIndex,
 	move *capacityUpgradeMove,
@@ -940,13 +1175,22 @@ func displacedToEvict(
 	jobs map[api.JobID]*api.JobInfo,
 	movers []*api.TaskInfo,
 	gpu v1.ResourceName,
+	draClass string,
 	cost func(*api.TaskInfo) float64,
 ) []*api.TaskInfo {
 	evict := make([]*api.TaskInfo, 0)
 	for _, name := range move.hold.Nodes {
 		node := nodes[name]
-		short := idx.outstanding(name) - node.FutureIdle().Get(gpu) - moversGpu(movers, node, gpu)
-		if short <= 0 {
+		futureIdle, futureDRA := nodeFutureIdleWithDRA(node)
+		for _, mover := range movers {
+			if mover.NodeName == name {
+				if len(mover.DRAResreq) > 0 && futureDRA == nil {
+					futureDRA = map[string]int64{}
+				}
+				releaseIntoIdle(node, futureIdle, futureDRA, mover, gpu, draClass)
+			}
+		}
+		if holdCoveredByIdle(node, futureIdle, futureDRA, idx, gpu, draClass) {
 			continue
 		}
 		wanted := map[types.UID]bool{}
@@ -971,36 +1215,272 @@ func displacedToEvict(
 			return running[i].Name < running[j].Name
 		})
 		for _, task := range running {
-			if short <= 0 {
+			if holdCoveredByIdle(node, futureIdle, futureDRA, idx, gpu, draClass) {
 				break
 			}
 			evict = append(evict, task)
-			short -= releasableGpu(node, task, gpu)
+			if len(task.DRAResreq) > 0 && futureDRA == nil {
+				futureDRA = map[string]int64{}
+			}
+			releaseIntoIdle(node, futureIdle, futureDRA, task, gpu, draClass)
 		}
 	}
 	return evict
 }
 
-// moversFit reports whether each mover still passes predicates on at least
-// one target node, so the successor is not evicted into an unschedulable
-// state (a taint or label changed since planning).
-func moversFit(move *capacityUpgradeMove, nodes map[string]*api.NodeInfo, movers []*api.TaskInfo, predicate capacityUpgradePredicate) bool {
-	if predicate == nil {
-		return true
-	}
-	for _, mover := range movers {
-		fits := false
-		for _, name := range move.hold.Nodes {
-			if err := predicate(mover, nodes[name], move.hold.gang()); err == nil {
-				fits = true
-				break
+func moveDisplacedTasks(move *capacityUpgradeMove, nodes map[string]*api.NodeInfo) map[string][]*api.TaskInfo {
+	out := make(map[string][]*api.TaskInfo, len(move.hold.Nodes))
+	for _, name := range move.hold.Nodes {
+		node := nodes[name]
+		if node == nil {
+			continue
+		}
+		wanted := map[types.UID]bool{}
+		for _, uid := range move.fragments[name].Displaced {
+			wanted[types.UID(uid)] = true
+		}
+		for _, task := range node.Tasks {
+			if task.Pod != nil && wanted[task.Pod.UID] && task.Status == api.Running {
+				out[name] = append(out[name], task)
 			}
 		}
-		if !fits {
+	}
+	return out
+}
+
+// moversFit re-proves that every mover can still be placed onto move's target
+// nodes using live scalar + DRA DeviceClass idle capacity (crediting movers
+// already on each target, plus expectedDisplaced when deciding whether to
+// displace them) and predicates, so a mover is never evicted after its
+// secondary DRA devices (such as NICs) or predicates stopped fitting.
+func moversFit(
+	move *capacityUpgradeMove,
+	nodes map[string]*api.NodeInfo,
+	movers []*api.TaskInfo,
+	expectedDisplaced map[string][]*api.TaskInfo,
+	gpu v1.ResourceName,
+	draClass string,
+	predicate capacityUpgradePredicate,
+) bool {
+	type targetState struct {
+		node    *api.NodeInfo
+		idle    *api.Resource
+		draIdle map[string]int64
+	}
+	targets := make([]targetState, 0, len(move.hold.Nodes))
+	for _, name := range move.hold.Nodes {
+		node := nodes[name]
+		if node == nil {
 			return false
 		}
+		var idle *api.Resource
+		var draIdle map[string]int64
+		if expectedDisplaced != nil {
+			idle, draIdle = nodeFutureIdleWithDRA(node)
+		} else {
+			idle, draIdle = nodeIdleWithDRA(node)
+		}
+		for _, mover := range movers {
+			if mover.NodeName == name {
+				if len(mover.DRAResreq) > 0 && draIdle == nil {
+					draIdle = map[string]int64{}
+				}
+				releaseIntoIdle(node, idle, draIdle, mover, gpu, draClass)
+			}
+		}
+		for _, disp := range expectedDisplaced[name] {
+			if len(disp.DRAResreq) > 0 && draIdle == nil {
+				draIdle = map[string]int64{}
+			}
+			releaseIntoIdle(node, idle, draIdle, disp, gpu, draClass)
+		}
+		targets = append(targets, targetState{node: node, idle: idle, draIdle: draIdle})
 	}
-	return true
+
+	// Planner-aligned mover order (matches simulateUpgradeInZone: largest GPU
+	// request first, then Name).
+	ordered := append([]*api.TaskInfo(nil), movers...)
+	sort.SliceStable(ordered, func(i, j int) bool {
+		if gi, gj := taskGpuWithDRA(ordered[i], gpu, draClass), taskGpuWithDRA(ordered[j], gpu, draClass); gi != gj {
+			return gi > gj
+		}
+		return ordered[i].Name < ordered[j].Name
+	})
+
+	needs := make([]*api.Resource, len(ordered))
+	for i, mover := range ordered {
+		if hasUnmovableDRAClaim(mover) {
+			return false
+		}
+		needs[i] = taskGpuNeed(mover, gpu)
+	}
+
+	// Memoize predicate checks per (mover, target) across fast-path and search.
+	predCache := make([]map[int]bool, len(ordered))
+	predOK := func(mIdx, tIdx int) bool {
+		if predicate == nil {
+			return true
+		}
+		if predCache[mIdx] == nil {
+			predCache[mIdx] = make(map[int]bool, len(targets))
+		}
+		if ok, seen := predCache[mIdx][tIdx]; seen {
+			return ok
+		}
+		ok := predicate(ordered[mIdx], targets[tIdx].node, move.hold.gang()) == nil
+		predCache[mIdx][tIdx] = ok
+		return ok
+	}
+
+	// Match upgradeTarget.idleGpu so target traversal order agrees with
+	// simulateUpgradeInZone (including non-aliased hybrid scalar+DRA nodes).
+	remainingIdleGpu := func(t targetState) float64 {
+		if isKEP5004Aliased(t.node, gpu, draClass) {
+			return t.idle.Get(gpu)
+		}
+		total := t.idle.Get(gpu)
+		if draClass != "" {
+			total += float64(t.draIdle[draClass]) * gpuMilli
+		}
+		return total
+	}
+
+	cloneTargets := func(src []targetState) []targetState {
+		out := make([]targetState, len(src))
+		for i, t := range src {
+			out[i] = targetState{
+				node:    t.node,
+				idle:    t.idle.Clone(),
+				draIdle: cloneDRAIdle(t.draIdle),
+			}
+		}
+		return out
+	}
+
+	sortedTargetOrder := func(ts []targetState) []int {
+		order := make([]int, len(ts))
+		for i := range ts {
+			order[i] = i
+		}
+		sort.SliceStable(order, func(i, j int) bool {
+			gi, gj := remainingIdleGpu(ts[order[i]]), remainingIdleGpu(ts[order[j]])
+			if gi != gj {
+				return gi > gj
+			}
+			return ts[order[i]].node.Name < ts[order[j]].node.Name
+		})
+		return order
+	}
+
+	// Fast path: replay the planner's exact greedy order (most-idle-GPUs-first
+	// per mover). Any unchanged placement produced by simulateUpgradeInZone
+	// succeeds here in O(M * T) without backtracking.
+	fastTargets := cloneTargets(targets)
+	fastOK := true
+	for mIdx, mover := range ordered {
+		placed := false
+		for _, tIdx := range sortedTargetOrder(fastTargets) {
+			if !resourcesFitNode(fastTargets[tIdx].node, needs[mIdx], mover.DRAResreq, fastTargets[tIdx].idle, fastTargets[tIdx].draIdle, gpu, draClass) {
+				continue
+			}
+			if !predOK(mIdx, tIdx) {
+				continue
+			}
+			consumeFromIdle(fastTargets[tIdx].node, fastTargets[tIdx].idle, fastTargets[tIdx].draIdle, needs[mIdx], mover.DRAResreq, gpu, draClass)
+			placed = true
+			break
+		}
+		if !placed {
+			fastOK = false
+			break
+		}
+	}
+	if fastOK {
+		return true
+	}
+
+	// Fallback: Minimum Remaining Values (MRV) with forward-checking and
+	// bounded backtracking. Always picks the unplaced mover with the fewest
+	// currently feasible targets (immediately failing if any unplaced mover has
+	// 0 feasible targets), avoiding symmetric DFS exhaustion on heterogeneous
+	// multi-node gangs whose capacities shifted since planning.
+	totalDRACount := func(t *api.TaskInfo) int64 {
+		var total int64
+		for _, r := range t.DRAResreq {
+			if r != nil && r.Count > 0 {
+				total += r.Count
+			}
+		}
+		return total
+	}
+	placedMover := make([]bool, len(ordered))
+	const maxSearchSteps = 2048
+	steps := 0
+	var search func(remaining int) bool
+	search = func(remaining int) bool {
+		if remaining == 0 {
+			return true
+		}
+		if steps >= maxSearchSteps {
+			return false
+		}
+		steps++
+
+		order := sortedTargetOrder(targets)
+		bestMover := -1
+		var bestFeasible []int
+		for mIdx, mover := range ordered {
+			if placedMover[mIdx] {
+				continue
+			}
+			feasible := make([]int, 0, len(order))
+			for _, tIdx := range order {
+				if resourcesFitNode(targets[tIdx].node, needs[mIdx], mover.DRAResreq, targets[tIdx].idle, targets[tIdx].draIdle, gpu, draClass) && predOK(mIdx, tIdx) {
+					feasible = append(feasible, tIdx)
+				}
+			}
+			if len(feasible) == 0 {
+				// Forward-check failure: an unplaced mover already has no feasible target.
+				return false
+			}
+			better := bestMover == -1 || len(feasible) < len(bestFeasible)
+			if !better && len(feasible) == len(bestFeasible) {
+				mi, mj := ordered[mIdx], ordered[bestMover]
+				if gi, gj := taskGpuWithDRA(mi, gpu, draClass), taskGpuWithDRA(mj, gpu, draClass); gi != gj {
+					better = gi > gj
+				} else if di, dj := totalDRACount(mi), totalDRACount(mj); di != dj {
+					better = di > dj
+				} else if needs[mIdx].Memory != needs[bestMover].Memory {
+					better = needs[mIdx].Memory > needs[bestMover].Memory
+				} else if needs[mIdx].MilliCPU != needs[bestMover].MilliCPU {
+					better = needs[mIdx].MilliCPU > needs[bestMover].MilliCPU
+				} else {
+					better = mi.Name < mj.Name
+				}
+			}
+			if better {
+				bestMover = mIdx
+				bestFeasible = feasible
+			}
+		}
+
+		placedMover[bestMover] = true
+		mover := ordered[bestMover]
+		need := needs[bestMover]
+		for _, tIdx := range bestFeasible {
+			savedIdle := targets[tIdx].idle.Clone()
+			savedDRA := cloneDRAIdle(targets[tIdx].draIdle)
+			consumeFromIdle(targets[tIdx].node, targets[tIdx].idle, targets[tIdx].draIdle, need, mover.DRAResreq, gpu, draClass)
+			if search(remaining - 1) {
+				return true
+			}
+			targets[tIdx].idle = savedIdle
+			targets[tIdx].draIdle = savedDRA
+		}
+		placedMover[bestMover] = false
+		return false
+	}
+	return search(len(ordered))
 }
 
 // capacityUpgradeStore writes capacity-upgrade state to the cluster.

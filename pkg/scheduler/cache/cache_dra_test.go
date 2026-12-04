@@ -287,7 +287,7 @@ func TestBuildTaskDRAResreq(t *testing.T) {
 			})
 			assert.NoError(t, err, "failed to wait for resource claim cache sync")
 
-			resreq, claimResreq, claimKeys, err := sc.buildTaskDRAInfo(tt.pod)
+			resreq, claimResreq, claimKeys, _, err := sc.buildTaskDRAInfo(tt.pod)
 			if tt.expectErr {
 				assert.Error(t, err)
 				assert.Nil(t, resreq)

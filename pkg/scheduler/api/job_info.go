@@ -134,6 +134,11 @@ type TaskInfo struct {
 	ResourceClaimKeys []string
 	// ResourceClaimDRAResreq stores per-claim DRA resources for shared-claim deduplication.
 	ResourceClaimDRAResreq map[string]map[string]*DRAResource
+	// ResourceClaimOpaque marks claims whose full device constraints cannot be
+	// verified by device-class counts alone (for example, per-request CEL
+	// selectors, device constraints, consumable capacity requests,
+	// FirstAvailable, or allocationMode=All requests).
+	ResourceClaimOpaque map[string]bool
 
 	TransactionContext
 	// LastTransaction holds the context of last scheduling transaction
@@ -381,6 +386,12 @@ func (ti *TaskInfo) Clone() *TaskInfo {
 	}
 	if ti.ResourceClaimDRAResreq != nil {
 		res.ResourceClaimDRAResreq = cloneResourceClaimDRAResreq(ti.ResourceClaimDRAResreq)
+	}
+	if len(ti.ResourceClaimOpaque) > 0 {
+		res.ResourceClaimOpaque = make(map[string]bool, len(ti.ResourceClaimOpaque))
+		for k, v := range ti.ResourceClaimOpaque {
+			res.ResourceClaimOpaque[k] = v
+		}
 	}
 	return res
 }
