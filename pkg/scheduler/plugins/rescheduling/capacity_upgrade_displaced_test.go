@@ -177,19 +177,87 @@ func TestUpgradeDisplacesLowestPriorityThenFewestPods(t *testing.T) {
 	}
 }
 
-// A pod moves have to make room over is never moved itself: displaced onto
-// costlier capacity it stays there, so no chain of moves can form.
-func TestUpgradeNeverMovesPodsAtOrBelowTheCeiling(t *testing.T) {
+// A pod moves have to make room over still moves itself, but only into GPUs
+// that are idle already: it never displaces a peer, so no chain of moves
+// can form.
+func TestUpgradeMovesPodsAtOrBelowTheCeilingOnlyIntoIdleCapacity(t *testing.T) {
 	f := newFixture(t)
 	f.addNode(tierNode("spot-1", "spot", "a"))
 	f.addNode(tierNode("reserved-1", "reserved", "a"))
-	f.fillers(t, "spot-1", 1, 1, -9)
+	mover := f.fillers(t, "spot-1", 1, 1, -9)[0]
 
 	if plans := f.planUpgrades(liveConf(), nil); len(plans) != 1 {
 		t.Fatalf("without a ceiling the pod moves into idle reserved GPUs, got %+v", plans)
 	}
-	if plans := f.planUpgrades(displacingConf(-9), nil); len(plans) != 0 {
-		t.Fatalf("expected no move of a pod at the ceiling, got %+v", plans)
+	store := newMemStore(f)
+	plans := f.startOnly(t, displacingConf(-9), store)
+	if len(plans) != 1 || plans[0].members[0].Name != mover.Name || plans[0].nodes["reserved-1"] != 1 || len(displacedNames(plans[0])) != 0 {
+		t.Fatalf("expected the filler moved into an idle reserved GPU, got %+v", plans)
+	}
+	if holds := f.holdsOn(t, "reserved-1"); len(holds) != 1 || len(holds[0].Displaced) != 0 {
+		t.Fatalf("expected a hold that displaces nothing, got %+v", holds)
+	}
+
+	// With every reserved GPU running a peer filler, the move would have to
+	// displace one: it is not planned.
+	g := newFixture(t)
+	g.addNode(tierNode("spot-1", "spot", "a"))
+	g.addNode(tierNode("reserved-1", "reserved", "a"))
+	g.fillers(t, "spot-1", 1, 1, -9)
+	peers := g.fillers(t, "reserved-1", 8, 1, -10)
+	if plans := g.planUpgrades(displacingConf(-9), nil); len(plans) != 0 {
+		t.Fatalf("expected no move that displaces a peer, got %+v", plans)
+	}
+	// One peer gone leaves one idle GPU, which the filler takes alone.
+	g.remove(t, peers[0])
+	plans = g.planUpgrades(displacingConf(-9), nil)
+	if len(plans) != 1 || len(displacedNames(plans[0])) != 0 {
+		t.Fatalf("expected the filler moved into the idle GPU, got %+v", plans)
+	}
+}
+
+// A pod one plan counts on displacing is not moved by a later plan in the
+// pass, nor by a later pass while the move displacing it is in flight: it
+// is on its way out, and its GPUs are promised to that move.
+func TestUpgradeNeverMovesAPodAMoveDisplaces(t *testing.T) {
+	f := newFixture(t)
+	f.addNode(tierNode("ondemand-1", "on-demand", "a"))
+	f.addNode(tierNode("spot-1", "spot", "a"))
+	f.addNode(tierNode("spot-2", "spot", "a"))
+	f.addNode(tierNode("reserved-1", "reserved", "a"))
+	f.placeGroup(t, 1, nil, tierPod("train", "ondemand-1", "pg-train", 8, -4, time.Hour))
+	// 7 idle reserved GPUs: too few for train, room for 7 fillers.
+	f.placeGroup(t, 1, nil, tierPod("resident", "reserved-1", "pg-resident", 1, -8, time.Hour))
+	fillers := f.fillers(t, "spot-1", 8, 1, -9)
+	conf := displacingConf(-9)
+	// spot-2 has no room for train: one filler next to a resident above
+	// the ceiling that stays put.
+	spotResident := tierPod("spot-resident", "spot-2", "pg-spot-resident", 7, -8, time.Hour)
+	spotResident.Labels[conf.OptOutLabel] = "false"
+	f.placeGroup(t, 1, nil, spotResident)
+	loner := f.fillers(t, "spot-2", 1, 1, -9)[0]
+	store := newMemStore(f)
+
+	// train, planned first, makes room on spot-1 over all 8 fillers; none
+	// of them may then take the idle reserved GPUs, which only the filler
+	// on spot-2 moves into.
+	plans := f.startOnly(t, conf, store)
+	if len(plans) != 2 || plans[0].members[0].Name != "train" || plans[0].target != "spot" || len(displacedNames(plans[0])) != 8 {
+		t.Fatalf("expected train onto spot-1 over its 8 fillers, got %+v", plans)
+	}
+	if plans[1].members[0].Name != loner.Name || plans[1].target != "reserved" || len(displacedNames(plans[1])) != 0 {
+		t.Fatalf("expected only the spot-2 filler moved into idle reserved GPUs, got %+v", plans[1])
+	}
+
+	// Next pass: a filler a move in flight displaces is no candidate,
+	// though it would be without that move.
+	for _, filler := range fillers {
+		if _, ok := capacityUpgradeCandidateFor(f.jobs[filler.Job], f.nodes, f.running, conf, conf.ranker(), gpuRes, f.index(), testNow); ok {
+			t.Fatalf("%s is being displaced and must not move", filler.Name)
+		}
+		if _, ok := capacityUpgradeCandidateFor(f.jobs[filler.Job], f.nodes, f.running, conf, conf.ranker(), gpuRes, newCapacityUpgradeIndex(), testNow); !ok {
+			t.Fatalf("%s should be a candidate without the move in flight", filler.Name)
+		}
 	}
 }
 

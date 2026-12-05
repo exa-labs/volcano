@@ -234,13 +234,16 @@ func (f *fixture) planUpgrades(conf *capacityUpgradeConf, predicate capacityUpgr
 
 // memStore is a capacityUpgradeStore that applies node writes to the
 // fixture's node annotations (so the next index sees them) and records
-// every write in order. Writes can be made to fail per node.
+// every write in order. Writes can be made to fail per node. With
+// applyGroups, PodGroup stamps are applied to the fixture's PodGroups too,
+// so a later pass plans against them.
 type memStore struct {
-	f         *fixture
-	log       []string
-	groups    []groupStamp
-	failNode  map[string]error
-	failStamp error
+	f           *fixture
+	log         []string
+	groups      []groupStamp
+	failNode    map[string]error
+	failStamp   error
+	applyGroups bool
 }
 
 func newMemStore(f *fixture) *memStore {
@@ -279,6 +282,23 @@ func (s *memStore) stampGroup(stamp groupStamp) error {
 	}
 	s.groups = append(s.groups, stamp)
 	s.log = append(s.log, "group:"+stamp.namespace+"/"+stamp.name)
+	if !s.applyGroups {
+		return nil
+	}
+	job := s.f.jobs[api.JobID(stamp.namespace+"/"+stamp.name)]
+	if job == nil || job.PodGroup == nil {
+		return fmt.Errorf("podgroup %s/%s not found", stamp.namespace, stamp.name)
+	}
+	if job.PodGroup.Annotations == nil {
+		job.PodGroup.Annotations = map[string]string{}
+	}
+	for key, value := range groupAnnotations(stamp) {
+		if value == nil {
+			delete(job.PodGroup.Annotations, key)
+		} else {
+			job.PodGroup.Annotations[key] = *value
+		}
+	}
 	return nil
 }
 

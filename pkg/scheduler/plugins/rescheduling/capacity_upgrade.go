@@ -54,8 +54,9 @@ import (
 // maxDisplacedPriority opens one exception for filler workloads: running
 // pods on a target at or below that priority count as room next to the
 // idle GPUs, and a move evicts the ones its placement relies on. The same
-// pods are never movers, so a displaced pod that relands on costlier
-// capacity stays there and the chain ends with it.
+// pods move only into GPUs that are idle already and never displace
+// anything, so a displaced pod that relands on costlier capacity moves back
+// only once cheaper GPUs are idle again, and the chain ends with it.
 //
 // The strategy owns the whole move as a transaction (see
 // capacity_upgrade_holds.go): it writes a hold for the mover onto each
@@ -65,7 +66,11 @@ import (
 // successor the controller creates is the only pod allowed onto the held
 // GPUs and cannot be pipelined back onto the capacity its predecessor is
 // still releasing. Gangs (PodGroups with minMember > 1) move as a whole; a
-// PodGroup of independent pods moves one pod per pass.
+// PodGroup of independent pods (the PodGroup a ReplicaSet's pods share)
+// moves one pod at a time, each replica a workload of its own: the group's
+// move budget scales with its replica count, and a replica whose successor
+// claimed its hold lifts the group's cooldown, so the next replica may move
+// in the next pass.
 const CapacityUpgradeStrategy = "capacityUpgrade"
 
 // DefaultCapacityUpgradeConf holds the default (dry-run) configuration.
@@ -127,7 +132,9 @@ type capacityUpgradeConf struct {
 	// identified by their controller owner.
 	IdentityLabels string `mapstructure:"identityLabels"`
 	// CooldownSeconds holds a PodGroup after a move so a job that bounces
-	// between tiers is not moved again immediately.
+	// between tiers is not moved again immediately. In a PodGroup of
+	// independent replicas it holds the group only after a move that did not
+	// complete: a replica's successor claiming its hold lifts the clock.
 	CooldownSeconds int `mapstructure:"cooldownSeconds"`
 	// MinPodAgeSeconds keeps freshly started pods in place: a pod younger
 	// than this has done too little work to be worth restarting.
@@ -140,7 +147,9 @@ type capacityUpgradeConf struct {
 	// MaxGangMoves caps gang moves started per pass.
 	MaxGangMoves int `mapstructure:"maxGangMoves"`
 	// MaxMovesPerGroup caps how often a workload (a PodGroup and the
-	// PodGroups that succeed it) is restarted by this strategy.
+	// PodGroups that succeed it) is restarted by this strategy. A PodGroup
+	// of independent replicas gets the cap once per live replica, so each
+	// replica is, on average, restarted no more often than a single pod.
 	MaxMovesPerGroup int `mapstructure:"maxMovesPerGroup"`
 	// MaxVictimPriority is the highest pod priority still movable; pods
 	// without an explicit priority count as 0.
@@ -148,8 +157,9 @@ type capacityUpgradeConf struct {
 	// MaxDisplacedPriority, when set, lets a move make room for itself:
 	// running GPU pods on a target node at or below this priority count as
 	// claimable capacity next to the node's idle GPUs, and the move evicts
-	// the ones its placement relies on. Pods at or below it are never
-	// movers, so a displaced pod cannot become the next mover. Unset (the
+	// the ones its placement relies on. Pods at or below it still move, but
+	// only into idle GPUs: their moves never displace anything, so a
+	// displaced pod cannot set off a move that displaces another. Unset (the
 	// default), a move only ever takes idle GPUs and restarts nothing but
 	// the mover.
 	MaxDisplacedPriority *int32 `mapstructure:"maxDisplacedPriority"`
@@ -201,6 +211,19 @@ func (c *capacityUpgradeConf) identityLabels() [][]string {
 	return parseIdentitySets(c.IdentityLabels)
 }
 
+// movesLimit is how many moves the candidate's PodGroup may go through, 0
+// for no limit: MaxMovesPerGroup, once per live replica for independent
+// replicas.
+func (c *capacityUpgradeConf) movesLimit(cand capacityUpgradeCandidate) int {
+	if c.MaxMovesPerGroup <= 0 {
+		return 0
+	}
+	if cand.replica {
+		return c.MaxMovesPerGroup * cand.replicas
+	}
+	return c.MaxMovesPerGroup
+}
+
 // loadCapacityUpgradeConf builds the strategy configuration from the
 // registered parameters.
 func loadCapacityUpgradeConf() *capacityUpgradeConf {
@@ -217,6 +240,9 @@ type capacityUpgradePlan struct {
 	members []*api.TaskInfo
 	// gang is true when the members must restart together.
 	gang bool
+	// replica is true when the mover is one of several independent pods
+	// sharing its PodGroup.
+	replica bool
 	// target and from are the capacity types the move goes to and from.
 	target, from string
 	zone         string
@@ -428,7 +454,7 @@ func startCapacityUpgradeMove(plan capacityUpgradePlan, idx *capacityUpgradeInde
 		}
 		return capacityHold{
 			Move: id, Group: group, Nodes: names, Movers: movers, Displaced: displaced, Identity: plan.identity,
-			Gpus: plan.nodes[name], Priority: plan.priority, Moves: plan.moves,
+			Gpus: plan.nodes[name], Priority: plan.priority, Moves: plan.moves, Replica: plan.replica,
 			Target: plan.target, From: plan.from, Until: until,
 		}
 	}
@@ -463,13 +489,14 @@ func startCapacityUpgradeMove(plan capacityUpgradePlan, idx *capacityUpgradeInde
 // stampCapacityUpgradeMover records the cooldown clock and move count on the
 // mover's PodGroup, and for a single pod spends the shared repack eviction
 // cap so gpuFragmentation does not move the replacement again in the same
-// window.
+// window. A replica's PodGroup has no such cap: gpuFragmentation holds
+// young replicas by their age instead.
 func stampCapacityUpgradeMover(plan capacityUpgradePlan, store capacityUpgradeStore) error {
 	pg := plan.job.PodGroup
 	return store.stampGroup(groupStamp{
 		namespace: pg.Namespace, name: pg.Name,
 		last: plan.at.UTC().Format(time.RFC3339), moves: plan.moves,
-		repack: !plan.gang,
+		repack: !plan.gang && !plan.replica,
 	})
 }
 
@@ -545,6 +572,10 @@ func planCapacityUpgrades(
 		if !cand.gang && conf.MaxPodMoves > 0 && pods+len(cand.members) > conf.MaxPodMoves {
 			continue
 		}
+		if ledger.anyTaken(cand.members) {
+			// An earlier plan in the pass counts on displacing a member.
+			continue
+		}
 		var placement *capacityUpgradePlacement
 		targetRank := 0
 		guard := newDemandGuard(demand, cand)
@@ -608,11 +639,12 @@ func planCapacityUpgrades(
 			}
 			continue
 		}
-		ledger.commit(placement)
+		ledger.commit(placement, cand.members)
 		plan := capacityUpgradePlan{
 			job:       cand.job,
 			members:   cand.members,
 			gang:      cand.gang,
+			replica:   cand.replica,
 			target:    nodes[placement.nodeNames()[0]].Node.Labels[conf.NodeLabelKey],
 			from:      cand.from,
 			zone:      placement.zone,
@@ -640,6 +672,13 @@ type capacityUpgradeCandidate struct {
 	job     *api.JobInfo
 	members []*api.TaskInfo
 	gang    bool
+	// replicas is the group's live GPU pod count; replica is true when
+	// there are several and they are not a gang.
+	replicas int
+	replica  bool
+	// idleOnly is true when a member is at or below the displaced priority
+	// ceiling: the move may only take idle GPUs, never displace a pod.
+	idleOnly bool
 	// priority is the group's highest member priority.
 	priority int32
 	// started is the group's oldest member start time.
@@ -658,16 +697,18 @@ type capacityUpgradeCandidate struct {
 }
 
 // capacityUpgradeCandidateFor decides whether a job may move and gathers
-// what the planner needs. Every GPU member must be running, controlled,
-// old enough, at or below the priority ceiling and above the displaced
-// one (a pod moves have to make room over is never moved itself), not opted
-// out and not disruption-protected (unless the protection is the owner's
-// lifecycle protection); at least one must run above the cheapest tier; the
-// group's
-// cooldown must have expired, its budget must remain, no move for it may be
-// in flight and its members must share an identity. A gang (minMember > 1)
-// moves whole; a PodGroup of independent pods moves its single most
-// expensive, oldest member.
+// what the planner needs. Every GPU member must be at or below the priority
+// ceiling, controlled, not opted out and not disruption-protected (unless
+// the protection is the owner's lifecycle protection). A mover must also be
+// ready: running, old enough and not being evicted by a move in flight. A
+// gang (minMember > 1) moves whole, so every GPU member must be ready; a
+// PodGroup of independent pods moves its single most expensive, oldest
+// ready member, so a sibling that is not ready (a pending replica, or the
+// young successor of the group's last move) only drops out of the pick. At
+// least one mover must run above the cheapest tier; the group's cooldown
+// must have expired, its budget must remain, no move for it may be in
+// flight and its movers must share an identity. A mover at or below the
+// displaced priority ceiling makes the move idle-only.
 func capacityUpgradeCandidateFor(
 	job *api.JobInfo,
 	nodes map[string]*api.NodeInfo,
@@ -688,10 +729,12 @@ func capacityUpgradeCandidateFor(
 	if !podGroupCooled(job.PodGroup, conf, now) {
 		return cand, false
 	}
-	cand.moves = podGroupMoves(job.PodGroup, conf)
-	if conf.MaxMovesPerGroup > 0 && cand.moves >= conf.MaxMovesPerGroup {
+	moves, ok := podGroupMoves(job.PodGroup)
+	if !ok {
 		return cand, false
 	}
+	cand.moves = moves
+	cand.gang = job.PodGroup.Spec.MinMember > 1
 	minAge := time.Duration(conf.MinPodAgeSeconds) * time.Second
 	ranks := map[types.UID]int{}
 	for _, task := range job.Tasks {
@@ -703,23 +746,18 @@ func capacityUpgradeCandidateFor(
 			// the gang but neither gate nor size the move.
 			continue
 		}
+		if task.Priority > conf.MaxVictimPriority || conf.shielded(task.Pod) {
+			return cand, false
+		}
 		sessionTask, isRunning := running[task.Pod.UID]
-		if !isRunning || sessionTask.Status != api.Running || idx.movers[task.Pod.UID] {
-			return cand, false
-		}
-		if task.Priority > conf.MaxVictimPriority || conf.displaces(task.Priority) {
-			return cand, false
-		}
-		if conf.shielded(task.Pod) {
-			return cand, false
-		}
 		started := podStartTime(task.Pod)
-		if started.IsZero() || now.Sub(started) < minAge {
-			return cand, false
-		}
-		node, ok := nodes[task.NodeName]
-		if !ok || node.Node == nil {
-			return cand, false
+		node, onNode := nodes[task.NodeName]
+		if !isRunning || sessionTask.Status != api.Running || idx.movers[task.Pod.UID] || idx.displaced[task.Pod.UID] ||
+			started.IsZero() || now.Sub(started) < minAge || !onNode || node.Node == nil {
+			if cand.gang {
+				return cand, false
+			}
+			continue
 		}
 		rank := ranker.Rank(node)
 		ranks[task.Pod.UID] = rank
@@ -743,8 +781,12 @@ func capacityUpgradeCandidateFor(
 	if len(cand.members) == 0 || cand.maxRank == 0 {
 		return cand, false
 	}
+	cand.replicas = liveGpuTasks(job, gpu)
+	cand.replica = !cand.gang && cand.replicas > 1
+	if limit := conf.movesLimit(cand); limit > 0 && cand.moves >= limit {
+		return cand, false
+	}
 	sort.Slice(cand.members, func(i, j int) bool { return cand.members[i].Name < cand.members[j].Name })
-	cand.gang = job.PodGroup.Spec.MinMember > 1
 	if !cand.gang && len(cand.members) > 1 {
 		// Independent pods sharing a PodGroup: move one at a time, the
 		// oldest of those on the most expensive tier.
@@ -763,6 +805,9 @@ func capacityUpgradeCandidateFor(
 	}
 	for _, member := range cand.members {
 		cand.gpus += taskGpu(member, gpu)
+		if conf.displaces(member.Priority) {
+			cand.idleOnly = true
+		}
 	}
 	identity, ok := groupIdentity(cand.members, conf.identityLabels())
 	if !ok {
@@ -877,8 +922,9 @@ func displaceablePods(node *api.NodeInfo, running map[types.UID]*api.TaskInfo, c
 }
 
 // commit records a plan: the target nodes lose the capacity the placement
-// consumed and the pods it displaces are spoken for.
-func (l *upgradeLedger) commit(placement *capacityUpgradePlacement) {
+// consumed, and the pods it displaces and its movers are spoken for, so no
+// later plan in the pass displaces a mover or moves a displaced pod.
+func (l *upgradeLedger) commit(placement *capacityUpgradePlacement, movers []*api.TaskInfo) {
 	for node, idle := range placement.idle {
 		l.idle[node] = idle
 	}
@@ -887,6 +933,20 @@ func (l *upgradeLedger) commit(placement *capacityUpgradePlacement) {
 			l.taken[pod.Pod.UID] = true
 		}
 	}
+	for _, mover := range movers {
+		l.taken[mover.Pod.UID] = true
+	}
+}
+
+// anyTaken reports whether an earlier plan in the pass counts on one of the
+// tasks.
+func (l *upgradeLedger) anyTaken(tasks []*api.TaskInfo) bool {
+	for _, task := range tasks {
+		if l.taken[task.Pod.UID] {
+			return true
+		}
+	}
+	return false
 }
 
 // capacityUpgradePlacement is a proven placement of one group.
@@ -915,10 +975,11 @@ func (p *capacityUpgradePlacement) nodeNames() []string {
 // that passes predicates. Idle capacity on a node is its ledger idle plus the
 // resources of the group's own members already running there (they restart,
 // so their GPUs come free). A member that fits no node's idle capacity is
-// placed where displacing the node's displaceable pods makes it fit; no
-// other running pod is counted. Nodes the guard reports spoken for are
-// skipped. For gangs, the target set is one zone at a time; the first zone
-// that fits wins. Returns nil unless every member places.
+// placed where displacing the node's displaceable pods makes it fit, unless
+// the group is idle-only; no other running pod is counted. Nodes the guard
+// reports spoken for are skipped. For gangs, the target set is one zone at a
+// time; the first zone that fits wins. Returns nil unless every member
+// places.
 func simulateUpgrade(
 	targets []*api.NodeInfo,
 	cand capacityUpgradeCandidate,
@@ -1126,7 +1187,7 @@ func simulateUpgradeInZone(
 			}
 			return false
 		}
-		if !place(false) && !place(true) {
+		if !place(false) && (cand.idleOnly || !place(true)) {
 			return nil
 		}
 	}
