@@ -712,14 +712,10 @@ func independentReplicasWithDRA(job *api.JobInfo, gpu v1.ResourceName, draClass 
 	return job.PodGroup != nil && job.PodGroup.Spec.MinMember <= 1 && liveGpuTasksWithDRA(job, gpu, draClass) > 1
 }
 
-// liveGpuTasks counts the job's GPU tasks that are neither finished nor
+// liveGpuTasksWithDRA counts the job's GPU tasks that are neither finished nor
 // terminating. The scheduler cache keeps both in the job (the finished pods
 // of a Job that runs its pods one after another, a replica on its way out),
 // and neither is a workload that may still be moved.
-func liveGpuTasks(job *api.JobInfo, gpu v1.ResourceName) int {
-	return liveGpuTasksWithDRA(job, gpu, api.DefaultDRADeviceClass(gpu))
-}
-
 func liveGpuTasksWithDRA(job *api.JobInfo, gpu v1.ResourceName, draClass string) int {
 	live := 0
 	for _, task := range job.Tasks {

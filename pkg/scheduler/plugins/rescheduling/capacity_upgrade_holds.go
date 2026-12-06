@@ -528,22 +528,8 @@ func groupIdentity(members []*api.TaskInfo, identitySets [][]string) (map[string
 	return identity, identity != nil
 }
 
-// taskGpu is the GPU quantity (scheduler units) a task occupies or requests,
-// including its default paired DRA DeviceClass.
-func taskGpu(task *api.TaskInfo, gpu v1.ResourceName) float64 {
-	return taskGpuWithDRA(task, gpu, api.DefaultDRADeviceClass(gpu))
-}
-
 func taskGpuWithDRA(task *api.TaskInfo, gpu v1.ResourceName, draClass string) float64 {
 	return api.TaskMaxResourceRequest(task, gpu, draClass)
-}
-
-// releasableGpu is the GPU quantity the node gets back once the task leaves
-// it: the task's GPUs less the DRA devices it holds that a taint keeps every
-// extended resource request off (NodeInfo.Releasable). On a node whose GPUs a
-// device plugin reports, it is taskGpu.
-func releasableGpu(node *api.NodeInfo, task *api.TaskInfo, gpu v1.ResourceName) float64 {
-	return releasableGpuWithDRA(node, task, gpu, api.DefaultDRADeviceClass(gpu))
 }
 
 func releasableGpuWithDRA(node *api.NodeInfo, task *api.TaskInfo, gpu v1.ResourceName, draClass string) float64 {
@@ -655,6 +641,52 @@ func capacityUpgradePredicateFnWithDRA(idx *capacityUpgradeIndex, gpu v1.Resourc
 				return api.NewFitErrWithStatus(task, node, &api.Status{
 					Code:   api.UnschedulableAndUnresolvable,
 					Reason: "capacityUpgrade: opaque or unresolved DRA claim cannot bypass held capacity",
+				})
+			}
+		}
+
+		// Fail closed when any overlapping DeviceClass pool on node has held
+		// capacity (explicit DRA or KEP-5004 aliased scalar) and the bystander
+		// requests an overlapping DeviceClass (explicitly or via KEP-5004).
+		hasOverlappingHold := false
+		for class, held := range idx.outstandingDRA(node.Name) {
+			if held > 0 && node.DRADeviceClasses[class].OverlapsOtherClass {
+				hasOverlappingHold = true
+				break
+			}
+		}
+		if !hasOverlappingHold {
+			for res, ext := range node.DRAExtendedResources {
+				if ext.DeviceClass == "" || !node.DRADeviceClasses[ext.DeviceClass].OverlapsOtherClass {
+					continue
+				}
+				if (res == gpu && idx.outstandingScalar(node.Name, draClass) > 0) ||
+					idx.outstandingDRAClass(node.Name, ext.DeviceClass) > 0 {
+					hasOverlappingHold = true
+					break
+				}
+			}
+		}
+		if hasOverlappingHold {
+			taskUsesOverlap := false
+			for class, req := range task.DRAResreq {
+				if req != nil && req.Count > 0 && node.DRADeviceClasses[class].OverlapsOtherClass {
+					taskUsesOverlap = true
+					break
+				}
+			}
+			if !taskUsesOverlap {
+				for res, ext := range node.DRAExtendedResources {
+					if ext.DeviceClass != "" && node.DRADeviceClasses[ext.DeviceClass].OverlapsOtherClass && task.InitResreq.Get(res) > 0 {
+						taskUsesOverlap = true
+						break
+					}
+				}
+			}
+			if taskUsesOverlap {
+				return api.NewFitErrWithStatus(task, node, &api.Status{
+					Code:   api.UnschedulableAndUnresolvable,
+					Reason: "capacityUpgrade: overlapping DRA DeviceClass cannot bypass held capacity",
 				})
 			}
 		}
@@ -1117,7 +1149,62 @@ func holdCoveredByIdle(node *api.NodeInfo, idle *api.Resource, draIdle map[strin
 			return false
 		}
 	}
+	for res, ext := range node.DRAExtendedResources {
+		if res == gpu || ext.DeviceClass == "" {
+			continue
+		}
+		if need := idx.outstandingDRAClass(node.Name, ext.DeviceClass); need > 0 {
+			if idle.Get(res) < float64(need)*gpuMilli {
+				return false
+			}
+		}
+	}
 	return true
+}
+
+// podHelpsHoldShortfall reports whether releasing task reduces at least one
+// unmet hold requirement checked by holdCoveredByIdle.
+func podHelpsHoldShortfall(node *api.NodeInfo, idle *api.Resource, draIdle map[string]int64, task *api.TaskInfo, idx *capacityUpgradeIndex, gpu v1.ResourceName, draClass string) bool {
+	relScalar := node.Releasable(task)
+	if ext, ok := node.DRAExtendedResources[gpu]; ok && ext.DeviceClass != "" {
+		jointHeld := idx.outstandingScalar(node.Name, draClass) + float64(idx.outstandingDRAClass(node.Name, ext.DeviceClass))*gpuMilli
+		if draClass == ext.DeviceClass {
+			jointHeld = max(jointHeld, idx.outstanding(node.Name))
+		}
+		if idle.Get(gpu) < jointHeld {
+			if relScalar.Get(gpu) > 0 || node.EffectiveDRAReleasable(task, ext.DeviceClass) > 0 {
+				return true
+			}
+		}
+	} else if scalarOut := idx.outstandingScalar(node.Name, draClass); scalarOut > 0 && idle.Get(gpu) < scalarOut {
+		if relScalar.Get(gpu) > 0 {
+			return true
+		}
+	}
+	for class, need := range idx.outstandingDRA(node.Name) {
+		if need <= 0 || draIdle[class] >= need {
+			continue
+		}
+		if node.EffectiveDRAReleasable(task, class) > 0 {
+			return true
+		}
+		for res, ext := range node.DRAExtendedResources {
+			if ext.DeviceClass == class && relScalar.Get(res) > 0 {
+				return true
+			}
+		}
+	}
+	for res, ext := range node.DRAExtendedResources {
+		if res == gpu || ext.DeviceClass == "" {
+			continue
+		}
+		if need := idx.outstandingDRAClass(node.Name, ext.DeviceClass); need > 0 && idle.Get(res) < float64(need)*gpuMilli {
+			if relScalar.Get(res) > 0 || node.EffectiveDRAReleasable(task, ext.DeviceClass) > 0 {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // targetsIdle reports whether every target node's alias-reconciled idle GPUs
@@ -1217,6 +1304,9 @@ func displacedToEvict(
 		for _, task := range running {
 			if holdCoveredByIdle(node, futureIdle, futureDRA, idx, gpu, draClass) {
 				break
+			}
+			if !podHelpsHoldShortfall(node, futureIdle, futureDRA, task, idx, gpu, draClass) {
+				continue
 			}
 			evict = append(evict, task)
 			if len(task.DRAResreq) > 0 && futureDRA == nil {

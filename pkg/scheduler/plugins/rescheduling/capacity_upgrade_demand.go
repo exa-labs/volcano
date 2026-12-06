@@ -18,8 +18,10 @@ package rescheduling
 
 import (
 	"sort"
+	"strings"
 
 	v1 "k8s.io/api/core/v1"
+	corev1helpers "k8s.io/component-helpers/scheduling/corev1"
 	"k8s.io/klog/v2"
 
 	"volcano.sh/volcano/pkg/scheduler/api"
@@ -99,7 +101,7 @@ func newUpgradeDemandWithDRA(
 			if task.Pod == nil || api.TaskInitResourceRequest(task, gpu, draClass) <= 0 {
 				continue
 			}
-			key := task.InitResreq.String() + "|" + draRequestKey(task.DRAResreq)
+			key := task.InitResreq.String() + "|" + draRequestKey(task.DRAResreq) + "|" + draClaimConstraintKey(task.Pod)
 			if requests[key] {
 				continue
 			}
@@ -173,17 +175,85 @@ func (d *upgradeDemand) fits(preemptor *api.TaskInfo, node *api.NodeInfo) bool {
 	if !resourcesFitNode(node, preemptor.InitResreq, preemptor.DRAResreq, room, draRoom, d.gpu, d.draClass) {
 		return false
 	}
+	if !allocatedClaimsMatchNode(preemptor, node) {
+		return false
+	}
 	// Pending gang members pin each other through pod affinity that no
 	// running peer satisfies yet; the node must not be ruled out on that.
 	return d.predicate == nil || d.predicate(preemptor, node, true) == nil
 }
 
-// sessionDemand builds the pendingDemand from the live session: preempt's
-// job gates, the session's Preemptable chain and the planner's predicate.
-func sessionDemand(gpu v1.ResourceName, predicate capacityUpgradePredicate) *upgradeDemand {
-	return sessionDemandWithDRA(gpu, api.DefaultDRADeviceClass(gpu), predicate)
+// draClaimConstraintKey distinguishes pending pods whose ResourceClaims can
+// impose different node constraints (e.g. a direct or already-created claim
+// allocated to a specific node) so demand deduplication does not collapse them.
+func draClaimConstraintKey(pod *v1.Pod) string {
+	if pod == nil || len(pod.Spec.ResourceClaims) == 0 {
+		return ""
+	}
+	statusByName := make(map[string]string, len(pod.Status.ResourceClaimStatuses))
+	for _, st := range pod.Status.ResourceClaimStatuses {
+		if st.ResourceClaimName != nil && *st.ResourceClaimName != "" {
+			statusByName[st.Name] = *st.ResourceClaimName
+		}
+	}
+	parts := make([]string, 0, len(pod.Spec.ResourceClaims))
+	for _, rc := range pod.Spec.ResourceClaims {
+		if rc.ResourceClaimName != nil && *rc.ResourceClaimName != "" {
+			parts = append(parts, "claim:"+*rc.ResourceClaimName)
+		} else if name := statusByName[rc.Name]; name != "" {
+			parts = append(parts, "status:"+name)
+		} else if rc.ResourceClaimTemplateName != nil && *rc.ResourceClaimTemplateName != "" {
+			parts = append(parts, "tpl:"+*rc.ResourceClaimTemplateName)
+		}
+	}
+	sort.Strings(parts)
+	return strings.Join(parts, ",")
 }
 
+// allocatedClaimsMatchNode reports whether every already-allocated
+// ResourceClaim referenced by a pending task allows scheduling on node.
+// probeTask strips ResourceClaims so hypothetical replacements can be probed
+// on candidate destinations, but a pending task with an existing allocated
+// claim is already pinned by claim.Status.Allocation.NodeSelector.
+func allocatedClaimsMatchNode(task *api.TaskInfo, node *api.NodeInfo) bool {
+	if Session == nil || Session.SharedDRAManager() == nil || task == nil || task.Pod == nil ||
+		len(task.Pod.Spec.ResourceClaims) == 0 || node == nil || node.Node == nil {
+		return true
+	}
+	claimLister := Session.SharedDRAManager().ResourceClaims()
+	if claimLister == nil {
+		return true
+	}
+	statusByName := make(map[string]string, len(task.Pod.Status.ResourceClaimStatuses))
+	for _, st := range task.Pod.Status.ResourceClaimStatuses {
+		if st.ResourceClaimName != nil && *st.ResourceClaimName != "" {
+			statusByName[st.Name] = *st.ResourceClaimName
+		}
+	}
+	for _, rc := range task.Pod.Spec.ResourceClaims {
+		var claimName string
+		if rc.ResourceClaimName != nil && *rc.ResourceClaimName != "" {
+			claimName = *rc.ResourceClaimName
+		} else if name := statusByName[rc.Name]; name != "" {
+			claimName = name
+		}
+		if claimName == "" {
+			continue
+		}
+		claim, err := claimLister.Get(task.Pod.Namespace, claimName)
+		if err != nil || claim == nil || claim.Status.Allocation == nil || claim.Status.Allocation.NodeSelector == nil {
+			continue
+		}
+		matched, err := corev1helpers.MatchNodeSelectorTerms(node.Node, claim.Status.Allocation.NodeSelector)
+		if err != nil || !matched {
+			return false
+		}
+	}
+	return true
+}
+
+// sessionDemandWithDRA builds the pendingDemand from the live session: preempt's
+// job gates, the session's Preemptable chain and the planner's predicate.
 func sessionDemandWithDRA(gpu v1.ResourceName, draClass string, predicate capacityUpgradePredicate) *upgradeDemand {
 	starving := func(job *api.JobInfo) bool {
 		if vr := Session.JobValid(job); vr != nil && !vr.Pass {

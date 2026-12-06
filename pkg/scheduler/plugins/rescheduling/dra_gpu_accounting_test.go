@@ -1966,4 +1966,290 @@ func TestDRAReschedulingReplicasTiersHoldsAndFillers(t *testing.T) {
 			t.Fatalf("reverse mismatch: expected outstandingScalar=0 for pure DRA hold with ScalarGpus=0, got %v", got)
 		}
 	})
+
+	t.Run("secondary_kep5004_scalar_nic_mover_displaces_and_advances", func(t *testing.T) {
+		const nicRes v1.ResourceName = "example.com/nic"
+		const nicClass = "nic.example.com"
+
+		f := newFixture(t)
+		spot := f.addNode(tierNode("spot-nic-src", "spot", "zone-a"))
+		res := f.addNode(tierNode("res-nic-dst", "reserved", "zone-a"))
+		for _, n := range []*api.NodeInfo{spot, res} {
+			n.Allocatable.SetScalar(nicRes, 1000)
+			n.Idle.SetScalar(nicRes, 1000)
+			n.DRAExtendedResources = map[v1.ResourceName]api.DRAExtendedResource{
+				api.GPUResourceName: {DeviceClass: api.DefaultGPUDRADeviceClass, Capacity: 8},
+				nicRes:              {DeviceClass: nicClass, Capacity: 1},
+			}
+			n.SetDRADeviceClasses(api.DRADeviceClasses{
+				api.DefaultGPUDRADeviceClass: {Capacity: 8},
+				nicClass:                     {Capacity: 1},
+			})
+		}
+
+		// Displaceable filler on reserved holds 1 scalar NIC + 1 explicit DRA GPU.
+		fillerPod := tierPod("nic-filler", res.Name, "pg-filler", 0, -9, time.Hour)
+		fillerPod.Spec.Containers[0].Resources.Requests[nicRes] = resource.MustParse("1")
+		fillerPod.Spec.Containers[0].Resources.Limits = v1.ResourceList{nicRes: resource.MustParse("1")}
+		fillerJob := f.placeGroup(t, 1, nil, fillerPod)
+		var fillerTask *api.TaskInfo
+		for _, tk := range fillerJob.Tasks {
+			res.RemoveTask(tk)
+			tk.DRAResreq = map[string]*api.DRAResource{api.DefaultGPUDRADeviceClass: {Count: 1}}
+			if err := res.AddTask(tk); err != nil {
+				t.Fatal(err)
+			}
+			fillerTask = tk
+		}
+
+		// Mover on spot needs 4 explicit DRA GPUs + 1 SCALAR KEP-5004 NIC.
+		moverPod := tierPod("mover-scalar-nic", spot.Name, "pg-mover-nic", 0, -4, time.Hour)
+		moverPod.Spec.Containers[0].Resources.Requests[nicRes] = resource.MustParse("1")
+		moverPod.Spec.Containers[0].Resources.Limits = v1.ResourceList{nicRes: resource.MustParse("1")}
+		moverJob := f.placeGroup(t, 1, nil, moverPod)
+		for _, tk := range moverJob.Tasks {
+			spot.RemoveTask(tk)
+			tk.DRAResreq = map[string]*api.DRAResource{api.DefaultGPUDRADeviceClass: {Count: 4}}
+			if err := spot.AddTask(tk); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		conf := liveConf()
+		conf.MaxDisplacedPriority = ptr.To(int32(-8))
+		store := newMemStore(f)
+		plans := f.startOnly(t, conf, store)
+		if len(plans) != 1 || len(plans[0].displaced[res.Name]) != 1 {
+			t.Fatalf("expected 1 plan displacing scalar NIC filler, got %+v", plans)
+		}
+		idx := f.index()
+		if got := idx.outstandingDRAClass(res.Name, nicClass); got != 1 {
+			t.Fatalf("expected hold to persist secondary KEP-5004 scalar NIC as DRACounts[%s]=1, got %d", nicClass, got)
+		}
+		// Step 1: advance must NOT see targetsIdle while scalar NIC filler runs;
+		// it must evict the filler instead of stalling in moversFit.
+		steps := advanceCapacityUpgradeMoves(idx, f.nodes, f.jobs, conf, testNow, nil)
+		if len(steps) != 1 || steps[0].outcome != "displacing" || len(steps[0].displaced) != 1 || steps[0].displaced[0].Name != "nic-filler" {
+			t.Fatalf("expected advance to evict scalar NIC filler, got %+v", steps)
+		}
+		// Step 2: once filler exits, targetsIdle flips true and advance evicts mover.
+		res.RemoveTask(fillerTask)
+		delete(fillerJob.Tasks, fillerTask.UID)
+		steps2 := advanceCapacityUpgradeMoves(idx, f.nodes, f.jobs, conf, testNow, nil)
+		if len(steps2) != 1 || steps2[0].outcome != "evicting" || len(steps2[0].movers) != 1 || steps2[0].movers[0].Name != "mover-scalar-nic" {
+			t.Fatalf("expected advance to evict mover once scalar NIC freed, got %+v", steps2)
+		}
+	})
+
+	t.Run("hybrid_node_makeRoom_and_displacedToEvict_skip_unrelated_legacy_gpu_pods", func(t *testing.T) {
+		f := newFixture(t)
+		spot := f.addNode(tierNode("spot-hyb", "spot", "zone-a"))
+		res := f.addNode(tierNode("res-hyb", "reserved", "zone-a"))
+		// Hybrid non-aliased nodes: separate legacy nvidia.com/gpu (8) and DRA gpu.nvidia.com (2).
+		spot.SetDRADeviceClasses(api.DRADeviceClasses{api.DefaultGPUDRADeviceClass: {Capacity: 4}})
+		res.SetDRADeviceClasses(api.DRADeviceClasses{api.DefaultGPUDRADeviceClass: {Capacity: 2}})
+
+		// a-legacy sorts before z-dra alphabetically at the same priority (-9),
+		// but holds ONLY legacy scalar GPUs (cannot satisfy a DRA-only shortage).
+		legacyJob := f.placeGroup(t, 1, nil, tierPod("a-legacy", res.Name, "pg-legacy", 2, -9, time.Hour))
+		var legacyTask *api.TaskInfo
+		for _, tk := range legacyJob.Tasks {
+			legacyTask = tk
+		}
+		draJob := f.placeGroup(t, 1, nil, tierPod("z-dra", res.Name, "pg-zdra", 0, -9, time.Hour))
+		var draTask *api.TaskInfo
+		for _, tk := range draJob.Tasks {
+			res.RemoveTask(tk)
+			tk.DRAResreq = map[string]*api.DRAResource{api.DefaultGPUDRADeviceClass: {Count: 2}}
+			if err := res.AddTask(tk); err != nil {
+				t.Fatal(err)
+			}
+			draTask = tk
+		}
+
+		moverJob := f.placeGroup(t, 1, nil, tierPod("dra-mover", spot.Name, "pg-mover", 0, -4, time.Hour))
+		var moverTask *api.TaskInfo
+		for _, tk := range moverJob.Tasks {
+			spot.RemoveTask(tk)
+			tk.DRAResreq = map[string]*api.DRAResource{api.DefaultGPUDRADeviceClass: {Count: 2}}
+			if err := spot.AddTask(tk); err != nil {
+				t.Fatal(err)
+			}
+			moverTask = tk
+		}
+
+		conf := liveConf()
+		conf.MaxDisplacedPriority = ptr.To(int32(-8))
+		plans := planCapacityUpgrades(f.nodes, f.jobs, f.running, conf, f.index(), testNow, nil, nil)
+		if len(plans) != 1 {
+			t.Fatalf("expected 1 plan, got %+v", plans)
+		}
+		displaced := plans[0].displaced[res.Name]
+		if len(displaced) != 1 || displaced[0].Name != "z-dra" {
+			t.Fatalf("expected makeRoom to displace ONLY z-dra (skipping unrelated a-legacy), got %+v", displaced)
+		}
+
+		// Even if a persisted hold listed BOTH a-legacy and z-dra, displacedToEvict
+		// must skip a-legacy because releasing it does not improve the DRA hold.
+		zero := 0.0
+		idx := newCapacityUpgradeIndex()
+		idx.addHold(res.Name, capacityHold{
+			Move: "m-hyb", Group: "default/pg-mover", Nodes: []string{res.Name},
+			Movers:    []string{string(moverTask.Pod.UID)},
+			Displaced: []string{string(legacyTask.Pod.UID), string(draTask.Pod.UID)},
+			Identity:  map[string]string{"app": "mover"},
+			Gpus:      2, ScalarGpus: &zero, DRACounts: map[string]int64{api.DefaultGPUDRADeviceClass: 2},
+			Until: testNow.Add(time.Hour).UTC().Format(time.RFC3339),
+		})
+		evict := displacedToEvict(idx, idx.moves["m-hyb"], f.nodes, f.jobs, []*api.TaskInfo{moverTask}, api.GPUResourceName, api.DefaultGPUDRADeviceClass, nil)
+		if len(evict) != 1 || evict[0].Name != "z-dra" {
+			t.Fatalf("expected displacedToEvict to evict ONLY z-dra, got %+v", evict)
+		}
+	})
+
+	t.Run("overlapping_device_class_blocked_by_scalar_kep5004_gpu_hold", func(t *testing.T) {
+		node := api.NewNodeInfo(&v1.Node{
+			ObjectMeta: metav1.ObjectMeta{Name: "res-overlap"},
+			Status: v1.NodeStatus{
+				Allocatable: v1.ResourceList{
+					v1.ResourceCPU:    resource.MustParse("64"),
+					v1.ResourceMemory: resource.MustParse("256Gi"),
+					v1.ResourcePods:   resource.MustParse("110"),
+				},
+				Capacity: v1.ResourceList{
+					v1.ResourceCPU:    resource.MustParse("64"),
+					v1.ResourceMemory: resource.MustParse("256Gi"),
+					v1.ResourcePods:   resource.MustParse("110"),
+				},
+			},
+		})
+		node.SetDRAExtendedResources(api.DRAExtendedResources{
+			api.GPUResourceName: {DeviceClass: api.DefaultGPUDRADeviceClass, Capacity: 1},
+		})
+		node.SetDRADeviceClasses(api.DRADeviceClasses{
+			api.DefaultGPUDRADeviceClass: {Capacity: 1, OverlapsOtherClass: true},
+			"gpu.alt":                    {Capacity: 1, OverlapsOtherClass: true},
+			"nic.disjoint":               {Capacity: 1, OverlapsOtherClass: false},
+		})
+
+		// 1. resourcesFitNode fails closed for scalar KEP-5004 GPU on overlapping class.
+		scalarNeed := api.NewResource(v1.ResourceList{api.GPUResourceName: resource.MustParse("1")})
+		idle, draIdle := nodeIdleWithDRA(node)
+		if resourcesFitNode(node, scalarNeed, nil, idle, draIdle, api.GPUResourceName, api.DefaultGPUDRADeviceClass) {
+			t.Fatalf("expected resourcesFitNode to fail closed on overlapping KEP-5004 GPU class")
+		}
+
+		// 2. Existing scalar KEP-5004 GPU hold must reject explicit bystander requesting
+		// overlapping class "gpu.alt", while still allowing disjoint "nic.disjoint".
+		idx := newCapacityUpgradeIndex()
+		idx.addHold(node.Name, capacityHold{
+			Move: "m-scalar-overlap", Group: "default/pg-scalar", Nodes: []string{node.Name},
+			Movers: []string{"uid-scalar"}, Identity: map[string]string{"app": "scalar"},
+			Gpus: 1, Until: testNow.Add(time.Hour).UTC().Format(time.RFC3339),
+		})
+		pred := capacityUpgradePredicateFnWithDRA(idx, api.GPUResourceName, api.DefaultGPUDRADeviceClass)
+
+		altBystander := api.NewTaskInfo(tierPod("alt-bystander", "", "pg-alt", 0, 0, time.Hour))
+		altBystander.DRAResreq = map[string]*api.DRAResource{"gpu.alt": {Count: 1}}
+		if err := pred(altBystander, node); err == nil {
+			t.Fatalf("expected overlapping gpu.alt bystander to be rejected against scalar KEP-5004 GPU hold")
+		}
+
+		disjointBystander := api.NewTaskInfo(tierPod("disjoint-bystander", "", "pg-disjoint", 0, 0, time.Hour))
+		disjointBystander.DRAResreq = map[string]*api.DRAResource{"nic.disjoint": {Count: 1}}
+		if err := pred(disjointBystander, node); err != nil {
+			t.Fatalf("expected disjoint nic.disjoint bystander to be admitted, got %v", err)
+		}
+	})
+
+	t.Run("pinned_direct_claim_pending_pod_does_not_block_unrelated_node_upgrade", func(t *testing.T) {
+		featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.DynamicResourceAllocation, true)
+
+		claimA := &resourcev1.ResourceClaim{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "claim-pinned-a"},
+			Spec: resourcev1.ResourceClaimSpec{
+				Devices: resourcev1.DeviceClaim{
+					Requests: []resourcev1.DeviceRequest{{
+						Name: "gpu",
+						Exactly: &resourcev1.ExactDeviceRequest{
+							DeviceClassName: api.DefaultGPUDRADeviceClass,
+							AllocationMode:  resourcev1.DeviceAllocationModeExactCount,
+							Count:           4,
+						},
+					}},
+				},
+			},
+			Status: resourcev1.ResourceClaimStatus{
+				Allocation: &resourcev1.AllocationResult{
+					NodeSelector: &v1.NodeSelector{
+						NodeSelectorTerms: []v1.NodeSelectorTerm{{
+							MatchExpressions: []v1.NodeSelectorRequirement{{
+								Key:      "kubernetes.io/hostname",
+								Operator: v1.NodeSelectorOpIn,
+								Values:   []string{"reserved-a"},
+							}},
+						}},
+					},
+				},
+			},
+		}
+		claimC := claimA.DeepCopy()
+		claimC.Name = "claim-pinned-c"
+		claimC.Status.Allocation.NodeSelector.NodeSelectorTerms[0].MatchExpressions[0].Values = []string{"reserved-c"}
+
+		w := newDRAWorld()
+		w.claims = append(w.claims, claimA, claimC)
+		w.node("reserved-a", map[string]string{
+			"kubernetes.io/hostname":      "reserved-a",
+			"karpenter.sh/capacity-type":  "reserved",
+			"topology.kubernetes.io/zone": "zone-a",
+		})
+		w.node("reserved-b", map[string]string{
+			"kubernetes.io/hostname":      "reserved-b",
+			"karpenter.sh/capacity-type":  "reserved",
+			"topology.kubernetes.io/zone": "zone-a",
+		})
+		w.node("spot-1", map[string]string{
+			"kubernetes.io/hostname":      "spot-1",
+			"karpenter.sh/capacity-type":  "spot",
+			"topology.kubernetes.io/zone": "zone-a",
+		})
+		// Pending high-priority pods in the SAME PodGroup with identical GPU counts
+		// but distinct direct claims (verifies demand deduplication does not collapse them).
+		pendingA := successorPod("hungry-a", "pg-hungry", 0, -2, testNow)
+		pendingA.Spec.ResourceClaims = []v1.PodResourceClaim{{Name: "accel", ResourceClaimName: ptr.To("claim-pinned-a")}}
+		pendingC := successorPod("hungry-c", "pg-hungry", 0, -2, testNow)
+		pendingC.Spec.ResourceClaims = []v1.PodResourceClaim{{Name: "accel", ResourceClaimName: ptr.To("claim-pinned-c")}}
+		w.run(pendingA, 0)
+		w.pods = append(w.pods, pendingC)
+		// Lower-priority mover on spot-1 wants 4 GPUs.
+		w.run(tierPod("mover", "spot-1", "pg-mover", 4, -6, time.Hour), 4)
+
+		ssn := w.open(t)
+		for _, n := range ssn.Nodes {
+			n.SetDRADeviceClasses(api.DRADeviceClasses{api.DefaultGPUDRADeviceClass: {Capacity: 8}})
+		}
+		for _, j := range ssn.Jobs {
+			for _, tk := range j.Tasks {
+				if tk.Name == "hungry-a" || tk.Name == "hungry-c" {
+					tk.DRAResreq = map[string]*api.DRAResource{api.DefaultGPUDRADeviceClass: {Count: 4}}
+				}
+			}
+		}
+
+		demand := newUpgradeDemandWithDRA(ssn.Jobs, api.GPUResourceName, api.DefaultGPUDRADeviceClass, nil, nil, sessionPredicate())
+		if len(demand.preemptors) != 2 {
+			t.Fatalf("expected both pinned-claim pending pods kept distinct in demand, got %d", len(demand.preemptors))
+		}
+		if demand.reclaim(sessionTask(t, ssn, "hungry-a"), ssn.Nodes["reserved-b"]) {
+			t.Fatalf("hungry-a is pinned to reserved-a and must NOT claim reserved-b")
+		}
+		if !demand.reclaim(sessionTask(t, ssn, "hungry-a"), ssn.Nodes["reserved-a"]) {
+			t.Fatalf("hungry-a SHOULD claim reserved-a where its allocated claim is pinned")
+		}
+		plans := planCapacityUpgrades(ssn.Nodes, ssn.Jobs, runningByUID(ssn), liveConf(), indexCapacityUpgrade(ssn.Nodes), testNow, sessionPredicate(), demand)
+		if len(plans) != 1 || plans[0].nodes["reserved-b"] != 4 {
+			t.Fatalf("expected mover to still upgrade onto unpinned reserved-b, got %+v", plans)
+		}
+	})
 }

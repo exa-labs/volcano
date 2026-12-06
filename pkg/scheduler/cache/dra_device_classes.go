@@ -304,10 +304,12 @@ func (s *draDeviceClassesState) build(
 			continue
 		}
 		claimKey := claim.Namespace + "/" + claim.Name
-		requestClass := map[string]string{}
+		exactRequestClass := map[string]string{}
 		for _, req := range claim.Spec.Devices.Requests {
-			if req.Exactly != nil && req.Exactly.DeviceClassName != "" {
-				requestClass[req.Name] = req.Exactly.DeviceClassName
+			if req.Exactly != nil && req.Exactly.DeviceClassName != "" &&
+				!ptr.Deref(req.Exactly.AdminAccess, false) &&
+				req.Exactly.AllocationMode != resourceapi.DeviceAllocationModeAll {
+				exactRequestClass[req.Name] = req.Exactly.DeviceClassName
 			}
 		}
 		for _, result := range claim.Status.Allocation.Devices.Results {
@@ -317,7 +319,7 @@ func (s *draDeviceClassesState) build(
 			id := structured.MakeDeviceID(result.Driver, result.Pool, result.Device)
 			memberships := byDevice[id]
 			if len(memberships) == 0 {
-				className := requestClass[result.Request]
+				className := exactRequestClass[result.Request]
 				if className == "" {
 					continue
 				}
@@ -339,19 +341,18 @@ func (s *draDeviceClassesState) build(
 				}
 				continue
 			}
-			reqClass := requestClass[result.Request]
+			exactClass := exactRequestClass[result.Request]
 			for _, m := range memberships {
-				if reqClass == "" || reqClass == m.class {
-					key := nodeClaimClassKey{node: m.node, claimKey: claimKey, class: m.class}
-					if maxCount, found := claimCounts[key]; found && standIn[key] < maxCount {
-						standIn[key]++
-						if unusable.Has(id) {
-							recordUnusable(m.node, m.class, claimKey)
-						} else {
-							recordExplicitUsable(m.node, m.class, claimKey)
-						}
-						continue
+				key := nodeClaimClassKey{node: m.node, claimKey: claimKey, class: m.class}
+				maxCount, found := claimCounts[key]
+				if exactClass == m.class && found && standIn[key] < maxCount {
+					standIn[key]++
+					if unusable.Has(id) {
+						recordUnusable(m.node, m.class, claimKey)
+					} else {
+						recordExplicitUsable(m.node, m.class, claimKey)
 					}
+					continue
 				}
 				if unusable.Has(id) {
 					recordUnusable(m.node, m.class, claimKey)
@@ -365,13 +366,21 @@ func (s *draDeviceClassesState) build(
 				}
 				if !externalAllocated[m.node][m.class].Has(id) {
 					externalAllocated[m.node][m.class].Insert(id)
-					if externalByClaim[m.node] == nil {
-						externalByClaim[m.node] = map[string]map[string]int64{}
+					// Only record an external device as adoptable under claimKey when
+					// the claim had no active holder on this node at snapshot time AND
+					// the result comes from a task-counted ExactCount request for this
+					// class. Overflow or opaque (FirstAvailable/All) results remain in
+					// externalAllocated without being subtracted when a task binds or
+					// stays active on claimKey.
+					if !found && exactClass == m.class {
+						if externalByClaim[m.node] == nil {
+							externalByClaim[m.node] = map[string]map[string]int64{}
+						}
+						if externalByClaim[m.node][m.class] == nil {
+							externalByClaim[m.node][m.class] = map[string]int64{}
+						}
+						externalByClaim[m.node][m.class][claimKey]++
 					}
-					if externalByClaim[m.node][m.class] == nil {
-						externalByClaim[m.node][m.class] = map[string]int64{}
-					}
-					externalByClaim[m.node][m.class][claimKey]++
 				}
 			}
 		}

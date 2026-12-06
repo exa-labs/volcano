@@ -296,6 +296,9 @@ func resourcesFitNode(
 		if scalarNeed <= 0 && explicitNeed <= 0 {
 			continue
 		}
+		if node.DRADeviceClasses[ext.DeviceClass].OverlapsOtherClass {
+			return false
+		}
 		jointMilli := scalarNeed + float64(explicitNeed)*gpuMilli
 		if jointMilli > idle.Get(res) {
 			return false

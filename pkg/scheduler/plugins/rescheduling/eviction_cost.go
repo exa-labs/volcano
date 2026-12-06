@@ -175,11 +175,6 @@ func (l *drainLedger) clone() *drainLedger {
 	return out
 }
 
-// book prices jobs with the gate's defaults.
-func (g evictionCostGate) book(jobs map[api.JobID]*api.JobInfo, gpu v1.ResourceName, now time.Time) *evictioncost.Book {
-	return evictioncost.NewBook(jobs, gpu, g.Defaults, now)
-}
-
 // bookWithDRA prices jobs with the gate's defaults and an explicit DRA
 // DeviceClass paired with gpu.
 func (g evictionCostGate) bookWithDRA(jobs map[api.JobID]*api.JobInfo, gpu v1.ResourceName, draClass string, now time.Time) *evictioncost.Book {

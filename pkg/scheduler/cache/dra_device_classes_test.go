@@ -543,3 +543,139 @@ func TestDRADeviceClassesPerDeviceSelectionOverlapAndOpaqueClaims(t *testing.T) 
 		t.Fatalf("node-1 after RemoveTask(direct-holder) = %+v, want Used=1000 Idle=1000", acctAfter)
 	}
 }
+
+func TestMixedExactAndFirstAvailableClaimPreservesOccupiedGPUs(t *testing.T) {
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, kubefeatures.DynamicResourceAllocation, true)
+
+	gpuClass := &resourceapi.DeviceClass{
+		ObjectMeta: metav1.ObjectMeta{Name: "gpu.nvidia.com"},
+		Spec: resourceapi.DeviceClassSpec{
+			Selectors: []resourceapi.DeviceSelector{{
+				CEL: &resourceapi.CELDeviceSelector{Expression: `device.driver == "gpu.nvidia.com"`},
+			}},
+		},
+	}
+	slice := &resourceapi.ResourceSlice{
+		ObjectMeta: metav1.ObjectMeta{Name: "node-1-gpu"},
+		Spec: resourceapi.ResourceSliceSpec{
+			NodeName: ptr.To("node-1"),
+			Driver:   "gpu.nvidia.com",
+			Pool:     resourceapi.ResourcePool{Name: "node-1", Generation: 1, ResourceSliceCount: 1},
+			Devices:  []resourceapi.Device{{Name: "gpu-0"}, {Name: "gpu-1"}},
+		},
+	}
+	// Single claim with BOTH an ExactCount request (gpu-0) and a FirstAvailable
+	// fallback request (gpu-1) allocated on node-1.
+	mixedClaim := &resourceapi.ResourceClaim{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "claim-mixed-gpu"},
+		Spec: resourceapi.ResourceClaimSpec{
+			Devices: resourceapi.DeviceClaim{
+				Requests: []resourceapi.DeviceRequest{
+					{
+						Name: "exact-gpu",
+						Exactly: &resourceapi.ExactDeviceRequest{
+							DeviceClassName: "gpu.nvidia.com",
+							AllocationMode:  resourceapi.DeviceAllocationModeExactCount,
+							Count:           1,
+						},
+					},
+					{
+						Name: "fallback-gpu",
+						FirstAvailable: []resourceapi.DeviceSubRequest{{
+							Name:            "sub-0",
+							DeviceClassName: "gpu.nvidia.com",
+							AllocationMode:  resourceapi.DeviceAllocationModeExactCount,
+							Count:           1,
+						}},
+					},
+				},
+			},
+		},
+		Status: resourceapi.ResourceClaimStatus{
+			Allocation: &resourceapi.AllocationResult{
+				Devices: resourceapi.DeviceAllocationResult{
+					Results: []resourceapi.DeviceRequestAllocationResult{
+						{Request: "exact-gpu", Driver: "gpu.nvidia.com", Pool: "node-1", Device: "gpu-0"},
+						{Request: "fallback-gpu/sub-0", Driver: "gpu.nvidia.com", Pool: "node-1", Device: "gpu-1"},
+					},
+				},
+			},
+		},
+	}
+
+	sc := NewCustomMockSchedulerCache("test", nil, nil, nil, nil, nil)
+	client := sc.Client()
+	if _, err := client.ResourceV1().DeviceClasses().Create(context.Background(), gpuClass, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.ResourceV1().ResourceSlices().Create(context.Background(), slice, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.ResourceV1().ResourceClaims(mixedClaim.Namespace).Create(context.Background(), mixedClaim, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	stop := make(chan struct{})
+	defer close(stop)
+	sc.Run(stop)
+	sc.WaitForCacheSync(stop)
+	node := util.BuildNode("node-1", v1.ResourceList{
+		v1.ResourceCPU:    resource.MustParse("32"),
+		v1.ResourceMemory: resource.MustParse("128Gi"),
+		v1.ResourcePods:   resource.MustParse("110"),
+	}, nil)
+	if err := sc.AddOrUpdateNode(node); err != nil {
+		t.Fatal(err)
+	}
+
+	// Case A: Claim unattached at snapshot time -> ExternalAllocated=2, only the
+	// 1 ExactCount device is adoptable under ExternalByClaim; binding a pod keeps
+	// both GPUs occupied (Used=2, Idle=0).
+	snapUnattached := sc.Snapshot()
+	stUnattached := snapUnattached.Nodes["node-1"].DRADeviceClasses["gpu.nvidia.com"]
+	if stUnattached.Capacity != 2 || stUnattached.ExternalAllocated != 2 || stUnattached.ExternalByClaim["default/claim-mixed-gpu"] != 1 {
+		t.Fatalf("unattached mixed claim state = %+v, want Capacity=2 ExternalAllocated=2 ExternalByClaim=1", stUnattached)
+	}
+	pod := &v1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "mixed-holder", UID: "uid-mixed-holder"},
+		Spec: v1.PodSpec{
+			NodeName:       "node-1",
+			ResourceClaims: []v1.PodResourceClaim{{Name: "accel", ResourceClaimName: ptr.To("claim-mixed-gpu")}},
+			Containers: []v1.Container{{
+				Name:  "c",
+				Image: "img",
+				Resources: v1.ResourceRequirements{
+					Requests: v1.ResourceList{v1.ResourceCPU: resource.MustParse("1")},
+					Claims:   []v1.ResourceClaim{{Name: "accel"}},
+				},
+			}},
+		},
+		Status: v1.PodStatus{Phase: v1.PodRunning},
+	}
+	ti, err := sc.NewTaskInfo(pod)
+	if err != nil {
+		t.Fatalf("NewTaskInfo(mixed-holder): %v", err)
+	}
+	ti.Status = schedulingapi.Allocated
+	ti.NodeName = ""
+	nAdopted := snapUnattached.Nodes["node-1"].Clone()
+	if err := nAdopted.AddTask(ti); err != nil {
+		t.Fatalf("AddTask(mixed-holder): %v", err)
+	}
+	if _, used, idle, _, _ := nAdopted.EffectiveDRAClassAccounting("gpu.nvidia.com"); used != 2 || idle != 0 {
+		t.Fatalf("after adopting unattached mixed claim: used=%d idle=%d, want used=2 idle=0", used, idle)
+	}
+
+	// Case B: Holder already running on node-1 at snapshot time -> ExactCount GPU
+	// is accounted by the task, FirstAvailable GPU stays non-adoptable external
+	// (ExternalAllocated=1, ExternalByClaim=0), so both GPUs remain occupied.
+	sc.AddPod(pod)
+	snapRunning := sc.Snapshot()
+	nRunning := snapRunning.Nodes["node-1"]
+	stRunning := nRunning.DRADeviceClasses["gpu.nvidia.com"]
+	if stRunning.ExternalAllocated != 1 || stRunning.ExternalByClaim["default/claim-mixed-gpu"] != 0 {
+		t.Fatalf("running mixed claim state = %+v, want ExternalAllocated=1 ExternalByClaim=0", stRunning)
+	}
+	if _, used, idle, _, _ := nRunning.EffectiveDRAClassAccounting("gpu.nvidia.com"); used != 2 || idle != 0 {
+		t.Fatalf("running mixed claim accounting: used=%d idle=%d, want used=2 idle=0", used, idle)
+	}
+}

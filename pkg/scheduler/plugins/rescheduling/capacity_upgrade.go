@@ -1121,43 +1121,80 @@ func (t *upgradeTarget) makeRoom(need *api.Resource, draNeed map[string]*api.DRA
 		draIdle = map[string]int64{}
 	}
 	rest = append(rest, t.queue...)
-	aliased := isKEP5004Aliased(t.node, gpu, draClass)
 	for !resourcesFitNode(t.node, need, draNeed, idle, draIdle, gpu, draClass) {
 		if len(rest) == 0 {
 			return nil, nil, false
 		}
-		var shortfall float64
-		if aliased {
-			jointNeed := need.Get(gpu) + float64(draReqCount(draNeed, draClass))*gpuMilli
-			avail := min(idle.Get(gpu), float64(draIdle[draClass])*gpuMilli)
-			shortfall = max(jointNeed-avail, 0)
-		} else {
-			scalarShort := max(need.Get(gpu)-idle.Get(gpu), 0)
-			var draShort float64
-			if d := draReqCount(draNeed, draClass); d > draIdle[draClass] {
-				draShort = float64(d-draIdle[draClass]) * gpuMilli
+		// Find the lowest priority level that contains at least one pod able
+		// to reduce an unmet resource requirement; never evict a pod whose
+		// freed resources cannot help any shortage (e.g. legacy GPU pods for
+		// a DRA-only shortage on a non-aliased hybrid node).
+		targetPrio := int32(0)
+		haveHelpful := false
+		haveGpuHelper := false
+		for _, pod := range rest {
+			if haveHelpful && pod.Priority != targetPrio {
+				break
 			}
-			shortfall = scalarShort + draShort
+			covered, totalShort := gpuShortfallCovered(t.node, pod, need, draNeed, idle, draIdle, gpu, draClass)
+			if !podHelpsUnmetNeed(t.node, pod, need, draNeed, idle, draIdle, gpu, draClass, covered) {
+				continue
+			}
+			if !haveHelpful {
+				targetPrio = pod.Priority
+				haveHelpful = true
+			}
+			if totalShort > 0 && covered > 0 {
+				haveGpuHelper = true
+			}
+		}
+		if !haveHelpful {
+			return nil, nil, false
 		}
 		cheapest := math.Inf(1)
-		for i := 0; t.cost != nil && i < len(rest) && rest[i].Priority == rest[0].Priority; i++ {
-			cheapest = math.Min(cheapest, t.costPerGpu(rest[i], shortfall, gpu, draClass))
+		if t.cost != nil {
+			for _, pod := range rest {
+				if pod.Priority < targetPrio {
+					continue
+				}
+				if pod.Priority > targetPrio {
+					break
+				}
+				covered, totalShort := gpuShortfallCovered(t.node, pod, need, draNeed, idle, draIdle, gpu, draClass)
+				if !podHelpsUnmetNeed(t.node, pod, need, draNeed, idle, draIdle, gpu, draClass, covered) {
+					continue
+				}
+				if haveGpuHelper && covered <= 0 {
+					continue
+				}
+				cheapest = math.Min(cheapest, t.costForCovered(pod, covered, totalShort))
+			}
 		}
 		pick := -1
 		for i, pod := range rest {
-			if pod.Priority != rest[0].Priority {
+			if pod.Priority < targetPrio {
+				continue
+			}
+			if pod.Priority > targetPrio {
 				break
 			}
-			if t.cost != nil && t.costPerGpu(pod, shortfall, gpu, draClass) > cheapest {
+			covered, totalShort := gpuShortfallCovered(t.node, pod, need, draNeed, idle, draIdle, gpu, draClass)
+			if !podHelpsUnmetNeed(t.node, pod, need, draNeed, idle, draIdle, gpu, draClass, covered) {
+				continue
+			}
+			if haveGpuHelper && covered <= 0 {
+				continue
+			}
+			if t.cost != nil && t.costForCovered(pod, covered, totalShort) > cheapest {
 				continue
 			}
 			pick = i
-			if releasableGpuWithDRA(t.node, pod, gpu, draClass) >= shortfall {
+			if totalShort > 0 && covered >= totalShort {
 				break
 			}
 		}
 		if pick < 0 {
-			pick = 0
+			return nil, nil, false
 		}
 		releaseIntoIdle(t.node, idle, draIdle, rest[pick], gpu, draClass)
 		displaced = append(displaced, rest[pick])
@@ -1166,14 +1203,115 @@ func (t *upgradeTarget) makeRoom(need *api.Resource, draNeed map[string]*api.DRA
 	return displaced, rest, true
 }
 
-// costPerGpu is the pod's eviction cost per GPU of the shortfall it covers:
-// GPUs beyond the shortfall buy nothing. A pod freeing no GPU while GPUs
-// are short costs +Inf; with no GPU shortfall it costs its full price.
-func (t *upgradeTarget) costPerGpu(pod *api.TaskInfo, shortfall float64, gpu v1.ResourceName, draClass string) float64 {
+// gpuShortfallCovered computes the remaining GPU shortfall across the node's
+// scalar and DRA GPU buckets (combined when KEP-5004 aliased, separate
+// otherwise) and how much of that shortfall releasing pod actually covers.
+func gpuShortfallCovered(
+	node *api.NodeInfo,
+	pod *api.TaskInfo,
+	need *api.Resource,
+	draNeed map[string]*api.DRAResource,
+	idle *api.Resource,
+	draIdle map[string]int64,
+	gpu v1.ResourceName,
+	draClass string,
+) (covered, totalShortfall float64) {
+	if isKEP5004Aliased(node, gpu, draClass) {
+		jointNeed := need.Get(gpu) + float64(draReqCount(draNeed, draClass))*gpuMilli
+		avail := min(idle.Get(gpu), float64(draIdle[draClass])*gpuMilli)
+		totalShortfall = max(jointNeed-avail, 0)
+		covered = min(releasableGpuWithDRA(node, pod, gpu, draClass), totalShortfall)
+		return covered, totalShortfall
+	}
+	scalarShort := max(need.Get(gpu)-idle.Get(gpu), 0)
+	var draShort float64
+	if d := draReqCount(draNeed, draClass); d > draIdle[draClass] {
+		draShort = float64(d-draIdle[draClass]) * gpuMilli
+	}
+	totalShortfall = scalarShort + draShort
+	scalarUnusable := pod.Resreq.Get(gpu) - node.Releasable(pod).Get(gpu)
+	scalarRel := max(taskGpuNeed(pod, gpu).Get(gpu)-scalarUnusable, 0)
+	var draRel float64
+	if draClass != "" {
+		draRel = float64(node.EffectiveDRAReleasable(pod, draClass)) * gpuMilli
+	}
+	covered = min(scalarRel, scalarShort) + min(draRel, draShort)
+	return covered, totalShortfall
+}
+
+// podHelpsUnmetNeed reports whether releasing pod reduces at least one unmet
+// requirement in resourcesFitNode.
+func podHelpsUnmetNeed(
+	node *api.NodeInfo,
+	pod *api.TaskInfo,
+	need *api.Resource,
+	draNeed map[string]*api.DRAResource,
+	idle *api.Resource,
+	draIdle map[string]int64,
+	gpu v1.ResourceName,
+	draClass string,
+	gpuCovered float64,
+) bool {
+	if gpuCovered > 0 {
+		return true
+	}
+	relScalar := node.Releasable(pod)
+	if need.MilliCPU > idle.MilliCPU && relScalar.MilliCPU > 0 {
+		return true
+	}
+	if need.Memory > idle.Memory && relScalar.Memory > 0 {
+		return true
+	}
+	for r, reqQty := range need.ScalarResources {
+		if r == gpu {
+			continue
+		}
+		if reqQty > idle.Get(r) && relScalar.Get(r) > 0 {
+			return true
+		}
+	}
+	for class, req := range draNeed {
+		if req == nil || req.Count <= 0 || draIdle[class] >= req.Count {
+			continue
+		}
+		if node.EffectiveDRAReleasable(pod, class) > 0 {
+			return true
+		}
+		for res, ext := range node.DRAExtendedResources {
+			if ext.DeviceClass == class && relScalar.Get(res) > 0 {
+				return true
+			}
+		}
+	}
+	for res, ext := range node.DRAExtendedResources {
+		if ext.DeviceClass == "" {
+			continue
+		}
+		jointMilli := need.Get(res) + float64(draReqCount(draNeed, ext.DeviceClass))*gpuMilli
+		if jointMilli <= 0 {
+			continue
+		}
+		shortScalar := jointMilli > idle.Get(res)
+		shortDRA := false
+		if _, hasClass := node.DRADeviceClasses[ext.DeviceClass]; hasClass {
+			shortDRA = int64(math.Ceil(jointMilli/gpuMilli)) > draIdle[ext.DeviceClass]
+		}
+		if shortScalar || shortDRA {
+			if relScalar.Get(res) > 0 || node.EffectiveDRAReleasable(pod, ext.DeviceClass) > 0 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// costForCovered is the pod's eviction cost per GPU of the shortfall it
+// actually covers: GPUs beyond the shortfall or in an unrelated pool buy
+// nothing. With no GPU shortfall it costs its full price.
+func (t *upgradeTarget) costForCovered(pod *api.TaskInfo, covered, shortfall float64) float64 {
 	if shortfall <= 0 {
 		return t.cost(pod)
 	}
-	covered := math.Min(releasableGpuWithDRA(t.node, pod, gpu, draClass), shortfall)
 	if covered <= 0 {
 		return math.Inf(1)
 	}
@@ -1276,6 +1414,21 @@ func simulateUpgradeInZone(
 							target.placedDRACounts = map[string]int64{}
 						}
 						target.placedDRACounts[class] += req.Count
+					}
+				}
+				// Persist secondary KEP-5004 scalar device demand (e.g. scalar
+				// NICs served by a DeviceClass) in placedDRACounts so hold
+				// coverage, displacement, and admission protect the aliased
+				// physical pool identically for scalar and explicit DRA forms.
+				for res, ext := range target.node.DRAExtendedResources {
+					if res == gpu || ext.DeviceClass == "" {
+						continue
+					}
+					if qty := need.Get(res); qty > 0 {
+						if target.placedDRACounts == nil {
+							target.placedDRACounts = map[string]int64{}
+						}
+						target.placedDRACounts[ext.DeviceClass] += int64(math.Ceil(qty / gpuMilli))
 					}
 				}
 				return true
