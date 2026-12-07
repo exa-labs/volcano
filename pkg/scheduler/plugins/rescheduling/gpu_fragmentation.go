@@ -94,9 +94,10 @@ const (
 const crossPoolName = "cross-pool"
 
 type gpuFragmentationConf struct {
-	DryRun      bool   `mapstructure:"dryRun"`
-	GpuResource string `mapstructure:"gpuResource"`
-	PoolLabel   string `mapstructure:"poolLabel"`
+	DryRun            bool    `mapstructure:"dryRun"`
+	GpuResource       string  `mapstructure:"gpuResource"`
+	GpuDraDeviceClass *string `mapstructure:"gpuDraDeviceClass"`
+	PoolLabel         string  `mapstructure:"poolLabel"`
 	// OptOutLabel excludes a pod from repacking when set to "false".
 	OptOutLabel string `mapstructure:"optOutLabel"`
 	// CrossPool widens consolidation to every GPU node in the cluster,
@@ -144,6 +145,10 @@ func newGpuFragmentationConf() *gpuFragmentationConf {
 	return conf
 }
 
+func (c *gpuFragmentationConf) gpuDraDeviceClass() string {
+	return resolveGpuDraDeviceClass(v1.ResourceName(c.GpuResource), c.GpuDraDeviceClass)
+}
+
 func (c *gpuFragmentationConf) parse(configs map[string]interface{}) {
 	if len(configs) == 0 {
 		return
@@ -177,6 +182,7 @@ var victimsFnForGpuFragmentation = func(tasks []*api.TaskInfo) []*api.TaskInfo {
 	}
 	gpuRepackPasses.Inc()
 	gpu := v1.ResourceName(conf.GpuResource)
+	draClass := conf.gpuDraDeviceClass()
 	// Without the capacityUpgrade strategy no move is in flight: its hold
 	// annotations, if any are left, are maintained and honoured by nothing.
 	idx := sessionCapacityUpgrade
@@ -238,7 +244,7 @@ var victimsFnForGpuFragmentation = func(tasks []*api.TaskInfo) []*api.TaskInfo {
 			drain.source, drain.pool, len(drain.moves), drain.gain, drain.destinations())
 		evicted := 0
 		for _, move := range drain.moves {
-			if err := stampGpuFragmentationVictim(move.victim, gpu); err != nil {
+			if err := stampGpuFragmentationVictim(move.victim, gpu, draClass); err != nil {
 				klog.Errorf("gpuFragmentation: skip eviction of %s/%s, failed to record move: %v",
 					move.victim.Namespace, move.victim.Name, err)
 				gpuRepackStampFailures.WithLabelValues("victim").Inc()
@@ -252,7 +258,7 @@ var victimsFnForGpuFragmentation = func(tasks []*api.TaskInfo) []*api.TaskInfo {
 		drain.observe("live", evicted)
 		gpuRepackLastDrain.WithLabelValues(drain.pool).SetToCurrentTime()
 	}
-	recordShuffleEvictions(GpuFragmentationStrategy, conf.EvictionCost.book(Session.Jobs, gpu, time.Now()), victims)
+	recordShuffleEvictions(GpuFragmentationStrategy, conf.EvictionCost.bookWithDRA(Session.Jobs, gpu, draClass, time.Now()), victims)
 	return victims
 }
 
@@ -262,11 +268,12 @@ var victimsFnForGpuFragmentation = func(tasks []*api.TaskInfo) []*api.TaskInfo {
 // and the replacement lands on either at random, undoing the drain.
 func gpuFragmentationNodeOrderFn(conf *gpuFragmentationConf) api.NodeOrderFn {
 	gpu := v1.ResourceName(conf.GpuResource)
+	draClass := conf.gpuDraDeviceClass()
 	return func(task *api.TaskInfo, node *api.NodeInfo) (float64, error) {
 		if node.Node == nil {
 			return 0, nil
 		}
-		if task.Resreq.Get(gpu) <= 0 && task.InitResreq.Get(gpu) <= 0 {
+		if api.TaskMaxResourceRequest(task, gpu, draClass) <= 0 {
 			return 0, nil
 		}
 		raw, ok := node.Node.Annotations[drainSourceAnnotation]
@@ -326,6 +333,19 @@ func probeTask(task *api.TaskInfo) *api.TaskInfo {
 	pod.UID = uuid.NewUUID()
 	pod.Spec.NodeName = ""
 	pod.Status = v1.PodStatus{}
+	if len(pod.Spec.ResourceClaims) > 0 {
+		// Template-backed ResourceClaims do not exist yet for the hypothetical
+		// replacement pod; clearing them lets PreFilter/Filter check all
+		// non-DRA predicates (affinity, nodeSelector, taints, CPU/memory) while
+		// the planner's ledger verifies every claimed DRA DeviceClass count.
+		pod.Spec.ResourceClaims = nil
+		for i := range pod.Spec.Containers {
+			pod.Spec.Containers[i].Resources.Claims = nil
+		}
+		for i := range pod.Spec.InitContainers {
+			pod.Spec.InitContainers[i].Resources.Claims = nil
+		}
+	}
 	return api.NewTaskInfo(pod)
 }
 
@@ -358,10 +378,11 @@ func planGpuFragmentationDrains(
 	predicate func(*api.TaskInfo, *api.NodeInfo) error,
 ) []gpuFragmentationDrain {
 	gpu := v1.ResourceName(conf.GpuResource)
+	draClass := conf.gpuDraDeviceClass()
 	rank := conf.tier()
 	pools := make(map[string][]*api.NodeInfo)
 	for _, node := range nodes {
-		if node.Node == nil || node.Allocatable.Get(gpu) <= 0 {
+		if node.Node == nil || node.EffectiveResourceAccounting(gpu, draClass).Allocatable <= 0 {
 			continue
 		}
 		if conf.CrossPool {
@@ -383,7 +404,7 @@ func planGpuFragmentationDrains(
 
 	drains := make([]gpuFragmentationDrain, 0)
 	planned := 0
-	book := conf.EvictionCost.book(jobs, gpu, now)
+	book := conf.EvictionCost.bookWithDRA(jobs, gpu, draClass, now)
 	byCost := conf.EvictionCost.orders(conf.MaxEvictionCostGpuSecondsPerGpu)
 	for _, pool := range poolNames {
 		if conf.MaxVictims > 0 && planned >= conf.MaxVictims {
@@ -401,17 +422,17 @@ func planGpuFragmentationDrains(
 			if !nodeCooled(member, conf, now) || idx.held(member.Name) {
 				continue
 			}
-			victims := movableGpuTasks(member, jobs, running, conf, idx, gpu, now)
+			victims := movableGpuTasks(member, jobs, running, conf, idx, gpu, draClass, now)
 			if len(victims) == 0 {
 				continue
 			}
-			sources = append(sources, drainable{source: member, victims: victims, price: conf.EvictionCost.drainPrice(book, member, victims, gpu)})
+			sources = append(sources, drainable{source: member, victims: victims, price: conf.EvictionCost.drainPrice(book, member, victims, gpu, draClass)})
 		}
 		sort.SliceStable(sources, func(i, j int) bool {
 			if ri, rj := rank(sources[i].source), rank(sources[j].source); ri != rj {
 				return ri > rj
 			}
-			ui, uj := gpuFullness(sources[i].source, gpu), gpuFullness(sources[j].source, gpu)
+			ui, uj := gpuFullness(sources[i].source, gpu, draClass), gpuFullness(sources[j].source, gpu, draClass)
 			if ui != uj {
 				return ui < uj
 			}
@@ -427,7 +448,7 @@ func planGpuFragmentationDrains(
 			}
 			return sources[i].source.Name < sources[j].source.Name
 		})
-		ledger := newDrainLedger(members, idx, gpu)
+		ledger := newDrainLedger(members, idx, gpu, draClass)
 		for _, cand := range sources {
 			source, victims := cand.source, cand.victims
 			if conf.MaxVictims > 0 && planned+len(victims) > conf.MaxVictims {
@@ -451,12 +472,12 @@ func planGpuFragmentationDrains(
 			}
 			if overCap && !conf.EvictionCost.DryRun {
 				// Count the skip only if the drain could have happened.
-				if moves := simulateDrain(members, source, victims, gpu, rank, ledger.clone(), predicate); len(moves) > 0 {
+				if moves := simulateDrain(members, source, victims, gpu, draClass, rank, ledger.clone(), predicate); len(moves) > 0 {
 					caught(moves, "skipped")
 				}
 				continue
 			}
-			moves := simulateDrain(members, source, victims, gpu, rank, ledger, predicate)
+			moves := simulateDrain(members, source, victims, gpu, draClass, rank, ledger, predicate)
 			if len(moves) == 0 {
 				continue
 			}
@@ -467,7 +488,7 @@ func planGpuFragmentationDrains(
 				pool:   pool,
 				source: source.Name,
 				moves:  moves,
-				gain:   source.Used.Get(gpu),
+				gain:   source.EffectiveResourceAccounting(gpu, draClass).Used,
 			})
 			planned += len(moves)
 		}
@@ -497,23 +518,29 @@ func nodeCooled(node *api.NodeInfo, conf *gpuFragmentationConf, now time.Time) b
 // is stale and it must not receive; a destination is about to gain pods and
 // will be stamped, so it must not be drained in the same pass.
 type drainLedger struct {
+	nodes   map[string]*api.NodeInfo
 	idle    map[string]*api.Resource
+	draIdle map[string]map[string]int64
 	drained map[string]bool
 	filled  map[string]bool
 }
 
-func newDrainLedger(members []*api.NodeInfo, idx *capacityUpgradeIndex, gpu v1.ResourceName) *drainLedger {
+func newDrainLedger(members []*api.NodeInfo, idx *capacityUpgradeIndex, gpu v1.ResourceName, draClass string) *drainLedger {
 	ledger := &drainLedger{
+		nodes:   make(map[string]*api.NodeInfo, len(members)),
 		idle:    make(map[string]*api.Resource, len(members)),
+		draIdle: make(map[string]map[string]int64, len(members)),
 		drained: make(map[string]bool),
 		filled:  make(map[string]bool),
 	}
 	for _, node := range members {
-		idle := node.Idle.Clone()
-		if outstanding := idx.outstanding(node.Name); outstanding > 0 {
-			idle.SetScalar(gpu, max(idle.Get(gpu)-outstanding, 0))
-		}
+		ledger.nodes[node.Name] = node
+		idle, dra := nodeIdleWithDRA(node)
+		subtractHoldFromIdle(node, idle, dra, idx, gpu, draClass)
 		ledger.idle[node.Name] = idle
+		if len(dra) > 0 {
+			ledger.draIdle[node.Name] = dra
+		}
 	}
 	return ledger
 }
@@ -527,29 +554,30 @@ func (l *drainLedger) touched(node string) bool {
 // commit records a planned drain: the source can no longer receive, the
 // destinations can no longer be drained, and the destinations' idle capacity
 // shrinks by what they absorbed.
-func (l *drainLedger) commit(source string, moves []gpuFragmentationMove, gpu v1.ResourceName) {
+func (l *drainLedger) commit(source string, moves []gpuFragmentationMove, gpu v1.ResourceName, draClass string) {
 	l.drained[source] = true
 	for _, move := range moves {
 		l.filled[move.destination] = true
-		l.idle[move.destination].Sub(taskGpuNeed(move.victim, gpu))
+		consumeFromIdle(l.nodes[move.destination], l.idle[move.destination], l.draIdle[move.destination], taskGpuNeed(move.victim, gpu), move.victim.DRAResreq, gpu, draClass)
 	}
 }
 
 // gpuFullness is the node's GPU utilization as a fraction of allocatable, so
 // differently-sized nodes in one pool compare fairly: which node survives a
 // consolidation should not depend on absolute GPU counts (or names).
-func gpuFullness(node *api.NodeInfo, gpu v1.ResourceName) float64 {
-	allocatable := node.Allocatable.Get(gpu)
-	if allocatable <= 0 {
+func gpuFullness(node *api.NodeInfo, gpu v1.ResourceName, draClass string) float64 {
+	acct := node.EffectiveResourceAccounting(gpu, draClass)
+	if acct.Allocatable <= 0 {
 		return 0
 	}
-	return node.Used.Get(gpu) / allocatable
+	return acct.Used / acct.Allocatable
 }
 
 // movableGpuTasks returns every GPU-consuming task on the node iff all of
-// them are safe to move (see movableTask). Draining is all-or-nothing — one
-// immovable GPU task keeps the node's GPUs stranded, so evicting the others
-// would churn pods without freeing the node.
+// them are safe to move (see movableTask) and without pinned/untracked DRA
+// claims. Draining is all-or-nothing — one immovable GPU task (or an
+// external/orphan DRA allocation) keeps the node's GPUs stranded, so evicting
+// the others would churn pods without freeing the node.
 func movableGpuTasks(
 	node *api.NodeInfo,
 	jobs map[api.JobID]*api.JobInfo,
@@ -557,18 +585,31 @@ func movableGpuTasks(
 	conf *gpuFragmentationConf,
 	idx *capacityUpgradeIndex,
 	gpu v1.ResourceName,
+	draClass string,
 	now time.Time,
 ) []*api.TaskInfo {
-	used := node.Used.Get(gpu)
-	if used <= 0 || used >= node.Allocatable.Get(gpu) {
+	acct := node.EffectiveResourceAccounting(gpu, draClass)
+	if acct.Used <= 0 || acct.Used >= acct.Allocatable {
 		return nil
+	}
+	if draClass != "" {
+		if ext, ok := node.DRAExtendedResources[gpu]; !ok || ext.DeviceClass != draClass {
+			if state, ok := node.DRADeviceClasses[draClass]; ok && state.ExternalAllocated > 0 {
+				// External/dangling DRA allocations stay pinned on the node
+				// even if every task leaves, so draining cannot free the node.
+				return nil
+			}
+		}
 	}
 	victims := make([]*api.TaskInfo, 0, len(node.Tasks))
 	for _, task := range node.Tasks {
-		if task.Resreq.Get(gpu) <= 0 && task.InitResreq.Get(gpu) <= 0 {
+		if api.TaskMaxResourceRequest(task, gpu, draClass) <= 0 {
 			continue
 		}
-		sessionTask := movableTask(task, jobs, running, conf, idx, gpu, now)
+		if hasUnmovableDRAClaim(task) {
+			return nil
+		}
+		sessionTask := movableTask(task, jobs, running, conf, idx, gpu, draClass, now)
 		if sessionTask == nil {
 			return nil
 		}
@@ -604,6 +645,7 @@ func movableTask(
 	conf *gpuFragmentationConf,
 	idx *capacityUpgradeIndex,
 	gpu v1.ResourceName,
+	draClass string,
 	now time.Time,
 ) *api.TaskInfo {
 	if task.Pod == nil {
@@ -642,7 +684,10 @@ func movableTask(
 	if job.PodGroup.Spec.MinMember > 1 {
 		return nil
 	}
-	if independentReplicas(job, gpu) {
+	if draClass != "" && hasUnknownLiveDRAClaim(job) {
+		return nil
+	}
+	if independentReplicasWithDRA(job, gpu, draClass) {
 		started := podStartTime(task.Pod)
 		if started.IsZero() || now.Sub(started) < time.Duration(conf.CooldownSeconds)*time.Second {
 			return nil
@@ -660,17 +705,21 @@ func movableTask(
 // Planning and stamping both go by it, and capacityUpgrade counts replicas
 // the same way.
 func independentReplicas(job *api.JobInfo, gpu v1.ResourceName) bool {
-	return job.PodGroup != nil && job.PodGroup.Spec.MinMember <= 1 && liveGpuTasks(job, gpu) > 1
+	return independentReplicasWithDRA(job, gpu, api.DefaultDRADeviceClass(gpu))
 }
 
-// liveGpuTasks counts the job's GPU tasks that are neither finished nor
+func independentReplicasWithDRA(job *api.JobInfo, gpu v1.ResourceName, draClass string) bool {
+	return job.PodGroup != nil && job.PodGroup.Spec.MinMember <= 1 && liveGpuTasksWithDRA(job, gpu, draClass) > 1
+}
+
+// liveGpuTasksWithDRA counts the job's GPU tasks that are neither finished nor
 // terminating. The scheduler cache keeps both in the job (the finished pods
 // of a Job that runs its pods one after another, a replica on its way out),
 // and neither is a workload that may still be moved.
-func liveGpuTasks(job *api.JobInfo, gpu v1.ResourceName) int {
+func liveGpuTasksWithDRA(job *api.JobInfo, gpu v1.ResourceName, draClass string) int {
 	live := 0
 	for _, task := range job.Tasks {
-		if task.Resreq.Get(gpu) <= 0 && task.InitResreq.Get(gpu) <= 0 {
+		if api.TaskMaxResourceRequest(task, gpu, draClass) <= 0 {
 			continue
 		}
 		if liveStatus(task.Status) {
@@ -730,6 +779,7 @@ func simulateDrain(
 	source *api.NodeInfo,
 	victims []*api.TaskInfo,
 	gpu v1.ResourceName,
+	draClass string,
 	rank func(*api.NodeInfo) int,
 	ledger *drainLedger,
 	predicate func(*api.TaskInfo, *api.NodeInfo) error,
@@ -737,12 +787,13 @@ func simulateDrain(
 	if len(victims) == 0 {
 		return nil
 	}
-	sourceFullness := gpuFullness(source, gpu)
+	sourceFullness := gpuFullness(source, gpu, draClass)
 	sourceRank := rank(source)
 	type candidate struct {
-		node *api.NodeInfo
-		rank int
-		idle *api.Resource
+		node    *api.NodeInfo
+		rank    int
+		idle    *api.Resource
+		draIdle map[string]int64
 	}
 	candidates := make([]candidate, 0, len(members))
 	for _, dest := range members {
@@ -750,10 +801,15 @@ func simulateDrain(
 			continue
 		}
 		destRank := rank(dest)
-		if destRank > sourceRank || (destRank == sourceRank && gpuFullness(dest, gpu) < sourceFullness) {
+		if destRank > sourceRank || (destRank == sourceRank && gpuFullness(dest, gpu, draClass) < sourceFullness) {
 			continue
 		}
-		candidates = append(candidates, candidate{node: dest, rank: destRank, idle: ledger.idle[dest.Name].Clone()})
+		candidates = append(candidates, candidate{
+			node:    dest,
+			rank:    destRank,
+			idle:    ledger.idle[dest.Name].Clone(),
+			draIdle: cloneDRAIdle(ledger.draIdle[dest.Name]),
+		})
 	}
 	if len(candidates) == 0 {
 		return nil
@@ -762,7 +818,7 @@ func simulateDrain(
 		if candidates[i].rank != candidates[j].rank {
 			return candidates[i].rank < candidates[j].rank
 		}
-		ui, uj := gpuFullness(candidates[i].node, gpu), gpuFullness(candidates[j].node, gpu)
+		ui, uj := gpuFullness(candidates[i].node, gpu, draClass), gpuFullness(candidates[j].node, gpu, draClass)
 		if ui != uj {
 			return ui > uj
 		}
@@ -772,7 +828,7 @@ func simulateDrain(
 	ordered := make([]*api.TaskInfo, len(victims))
 	copy(ordered, victims)
 	sort.SliceStable(ordered, func(i, j int) bool {
-		return taskGpuNeed(ordered[i], gpu).Get(gpu) > taskGpuNeed(ordered[j], gpu).Get(gpu)
+		return api.TaskMaxResourceRequest(ordered[i], gpu, draClass) > api.TaskMaxResourceRequest(ordered[j], gpu, draClass)
 	})
 
 	moves := make([]gpuFragmentationMove, 0, len(ordered))
@@ -780,7 +836,7 @@ placement:
 	for _, victim := range ordered {
 		need := taskGpuNeed(victim, gpu)
 		for i := range candidates {
-			if !need.LessEqual(candidates[i].idle, api.Zero) {
+			if !resourcesFitNode(candidates[i].node, need, victim.DRAResreq, candidates[i].idle, candidates[i].draIdle, gpu, draClass) {
 				continue
 			}
 			if predicate != nil {
@@ -788,13 +844,13 @@ placement:
 					continue
 				}
 			}
-			candidates[i].idle.Sub(need)
+			consumeFromIdle(candidates[i].node, candidates[i].idle, candidates[i].draIdle, need, victim.DRAResreq, gpu, draClass)
 			moves = append(moves, gpuFragmentationMove{victim: victim, destination: candidates[i].node.Name})
 			continue placement
 		}
 		return nil
 	}
-	ledger.commit(source.Name, moves, gpu)
+	ledger.commit(source.Name, moves, gpu, draClass)
 	return moves
 }
 
@@ -843,12 +899,12 @@ func stampGpuFragmentationNodes(drain gpuFragmentationDrain) error {
 // before eviction. Failure aborts this victim's eviction so its cap cannot
 // be silently overspent. A PodGroup of independent replicas has no cap (see
 // movableTask) and is not stamped.
-func stampGpuFragmentationVictim(victim *api.TaskInfo, gpu v1.ResourceName) error {
+func stampGpuFragmentationVictim(victim *api.TaskInfo, gpu v1.ResourceName, draClass string) error {
 	job := Session.Jobs[victim.Job]
 	if job == nil || job.PodGroup == nil {
 		return fmt.Errorf("podgroup for %s/%s not found", victim.Namespace, victim.Name)
 	}
-	if independentReplicas(job, gpu) {
+	if independentReplicasWithDRA(job, gpu, draClass) {
 		return nil
 	}
 	pgPatch := []byte(fmt.Sprintf(`{"metadata":{"annotations":{%q:"1"}}}`, groupEvictionAnnotation))

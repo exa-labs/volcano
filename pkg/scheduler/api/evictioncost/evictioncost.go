@@ -76,6 +76,10 @@ const (
 	GateUnannouncedKey    = "gateUnannounced"
 	// GPUResourceKey names the resource preempt and reclaim count as GPUs.
 	GPUResourceKey = "evictionCostGpuResource"
+	// GPUDRADeviceClassKey names the DRA DeviceClass paired with GPUResourceKey.
+	// When omitted, api.DefaultDRADeviceClass(gpu) applies; setting "" disables
+	// DRA GPU counting for eviction cost.
+	GPUDRADeviceClassKey = "evictionCostGpuDraDeviceClass"
 	// GPUResource is the resource eviction cost counts for preempt and reclaim.
 	GPUResource                  = v1.ResourceName("nvidia.com/gpu")
 	defaultStartupSeconds        = 300
@@ -284,18 +288,29 @@ var errBeforeStart = errors.New("before the pod started")
 // earliest start and productive time and the latest checkpoint win, and
 // declarations take the most expensive value (largest S, D and grace;
 // scratch over checkpoint over stateless). ok is false without members.
+//
+// When gpu is nvidia.com/gpu, explicit DRA claims of api.DefaultGPUDRADeviceClass
+// are counted alongside scalar requests. Use GangWithDRA to override or disable
+// the paired DRA DeviceClass.
 func Gang(tasks []*api.TaskInfo, gpu v1.ResourceName, now float64) (f Facts, ok bool) {
+	return GangWithDRA(tasks, gpu, api.DefaultDRADeviceClass(gpu), now)
+}
+
+// GangWithDRA aggregates members like Gang, pairing scalar gpu with explicit
+// DRA claims of draDeviceClass (deduplicating shared ResourceClaims across
+// gang members).
+func GangWithDRA(tasks []*api.TaskInfo, gpu v1.ResourceName, draDeviceClass string, now float64) (f Facts, ok bool) {
+	members := make([]*api.TaskInfo, 0, len(tasks))
 	for _, task := range tasks {
 		if task.Pod == nil {
 			continue
 		}
+		members = append(members, task)
 		m := ParsePod(task.Pod, now)
-		m.GPUs = task.Resreq.Get(gpu) / gpuMilli
 		if !ok {
 			f, ok = m, true
 			continue
 		}
-		f.GPUs += m.GPUs
 		f.StartedAt = math.Min(f.StartedAt, m.StartedAt)
 		f.GraceSeconds = math.Max(f.GraceSeconds, m.GraceSeconds)
 		f.Resume = costlierResume(f.Resume, m.Resume)
@@ -304,6 +319,9 @@ func Gang(tasks []*api.TaskInfo, gpu v1.ResourceName, now float64) (f Facts, ok 
 		f.ProductiveAt = pick(f.ProductiveAt, m.ProductiveAt, math.Min)
 		f.LastCheckpoint = pick(f.LastCheckpoint, m.LastCheckpoint, math.Max)
 		f.Announced = f.Announced || m.Announced
+	}
+	if ok {
+		f.GPUs = api.DeduplicatedTasksResourceRequest(members, gpu, draDeviceClass) / gpuMilli
 	}
 	return f, ok
 }
@@ -338,10 +356,11 @@ type Price struct {
 // priced once, from its running members, the first time it is asked for; it
 // is safe for concurrent use.
 type Book struct {
-	jobs     map[api.JobID]*api.JobInfo
-	gpu      v1.ResourceName
-	defaults Defaults
-	now      float64
+	jobs           map[api.JobID]*api.JobInfo
+	gpu            v1.ResourceName
+	draDeviceClass string
+	defaults       Defaults
+	now            float64
 
 	mu     sync.Mutex
 	prices map[api.JobID]Price
@@ -350,20 +369,35 @@ type Book struct {
 	released map[api.TaskID]bool
 }
 
-// NewBook returns a book over the session's jobs.
+// NewBook returns a book over the session's jobs, using the default DRA
+// DeviceClass paired with gpu.
 func NewBook(jobs map[api.JobID]*api.JobInfo, gpu v1.ResourceName, defaults Defaults, now time.Time) *Book {
+	return NewBookWithDRA(jobs, gpu, api.DefaultDRADeviceClass(gpu), defaults, now)
+}
+
+// NewBookWithDRA returns a book over the session's jobs using an explicit DRA
+// DeviceClass paired with gpu (empty disables DRA GPU counting).
+func NewBookWithDRA(jobs map[api.JobID]*api.JobInfo, gpu v1.ResourceName, draDeviceClass string, defaults Defaults, now time.Time) *Book {
 	released := map[api.TaskID]bool{}
 	for _, job := range jobs {
 		for uid := range job.TaskStatusIndex[api.Releasing] {
 			released[uid] = true
 		}
 	}
-	return &Book{jobs: jobs, gpu: gpu, defaults: defaults, now: float64(now.Unix()), prices: map[api.JobID]Price{}, released: released}
+	return &Book{
+		jobs:           jobs,
+		gpu:            gpu,
+		draDeviceClass: draDeviceClass,
+		defaults:       defaults,
+		now:            float64(now.Unix()),
+		prices:         map[api.JobID]Price{},
+		released:       released,
+	}
 }
 
 // Of prices facts aggregated over an arbitrary member set.
 func (b *Book) Of(tasks []*api.TaskInfo) Price {
-	f, ok := Gang(tasks, b.gpu, b.now)
+	f, ok := GangWithDRA(tasks, b.gpu, b.draDeviceClass, b.now)
 	if !ok {
 		return Price{}
 	}

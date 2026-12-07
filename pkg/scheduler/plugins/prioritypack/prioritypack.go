@@ -73,6 +73,10 @@ const (
 	// whose amount measures what a rising ceiling caps. Only tasks
 	// requesting it are scored.
 	ResourceArg = "prioritypack.resource"
+	// DRADeviceClassArg names the DRA DeviceClass paired with ResourceArg.
+	// When omitted, api.DefaultDRADeviceClass applies; setting "" disables
+	// DRA claim counting.
+	DRADeviceClassArg = "prioritypack.draDeviceClass"
 
 	// DefaultWeight matches binpack at its production weight, so among
 	// nodes that cost the same, fullness still decides.
@@ -117,25 +121,36 @@ type occupancy struct {
 	empty   bool
 }
 
-// occupancyOf summarizes the holders of resource on node.
+// occupancyOf summarizes the holders of resource (and its default paired DRA
+// DeviceClass) on node.
 func occupancyOf(node *api.NodeInfo, resource v1.ResourceName) occupancy {
+	return occupancyOfWithDRA(node, resource, api.DefaultDRADeviceClass(resource))
+}
+
+// occupancyOfWithDRA summarizes the holders of resource (and draDeviceClass)
+// on node. Shared DRA ResourceClaims are deduplicated so two pods referencing
+// the same claim do not inflate held capacity.
+func occupancyOfWithDRA(node *api.NodeInfo, resource v1.ResourceName, draDeviceClass string) occupancy {
 	o := occupancy{empty: true}
+	holders := make([]*api.TaskInfo, 0, len(node.Tasks))
 	for _, task := range node.Tasks {
 		if !holds(task) {
 			continue
 		}
-		amount := task.Resreq.Get(resource)
-		if amount <= 0 {
+		if api.TaskResourceRequest(task, resource, draDeviceClass) <= 0 {
 			continue
 		}
+		holders = append(holders, task)
 		if o.empty || task.Priority > o.ceiling {
 			o.ceiling = task.Priority
 		}
 		if o.empty || task.Priority < o.lowest {
 			o.lowest = task.Priority
 		}
-		o.held += amount
 		o.empty = false
+	}
+	if !o.empty {
+		o.held = api.DeduplicatedTasksResourceRequest(holders, resource, draDeviceClass)
 	}
 	return o
 }
@@ -149,15 +164,65 @@ func (o occupancy) cost(p int32) float64 {
 	return float64(int64(p)-int64(o.ceiling)) * o.held
 }
 
-// capped is the resource on the node held below its ceiling.
+// capped is the resource (and its default paired DRA DeviceClass) on the node
+// held below its ceiling.
 func capped(node *api.NodeInfo, resource v1.ResourceName, ceiling int32) float64 {
-	var total float64
+	return cappedWithDRA(node, resource, api.DefaultDRADeviceClass(resource), ceiling)
+}
+
+// cappedWithDRA is the resource (and draDeviceClass) on the node held below
+// its ceiling. Shared DRA ResourceClaims also held by a task at the ceiling
+// are not counted as capped below it.
+func cappedWithDRA(node *api.NodeInfo, resource v1.ResourceName, draDeviceClass string, ceiling int32) float64 {
+	var scalar float64
+	atCeilingClaims := map[string]bool{}
+	below := make([]*api.TaskInfo, 0, len(node.Tasks))
 	for _, task := range node.Tasks {
-		if holds(task) && task.Priority < ceiling {
-			total += task.Resreq.Get(resource)
+		if !holds(task) {
+			continue
+		}
+		if task.Priority >= ceiling {
+			if draDeviceClass != "" {
+				for claimKey, byClass := range task.ResourceClaimDRAResreq {
+					if req := byClass[draDeviceClass]; req != nil && req.Count > 0 {
+						atCeilingClaims[claimKey] = true
+					}
+				}
+			}
+			continue
+		}
+		if api.TaskResourceRequest(task, resource, draDeviceClass) <= 0 {
+			continue
+		}
+		below = append(below, task)
+	}
+	if len(atCeilingClaims) == 0 {
+		return api.DeduplicatedTasksResourceRequest(below, resource, draDeviceClass)
+	}
+	var draCount int64
+	seen := map[string]bool{}
+	for _, task := range below {
+		if task.Resreq != nil {
+			scalar += task.Resreq.Get(resource)
+		}
+		if draDeviceClass == "" {
+			continue
+		}
+		if len(task.ResourceClaimDRAResreq) > 0 {
+			for claimKey, byClass := range task.ResourceClaimDRAResreq {
+				if atCeilingClaims[claimKey] || seen[claimKey] {
+					continue
+				}
+				if req := byClass[draDeviceClass]; req != nil && req.Count > 0 {
+					seen[claimKey] = true
+					draCount = api.SaturatingAdd(draCount, req.Count)
+				}
+			}
+		} else if n := api.TaskDRACount(task, draDeviceClass); n > 0 {
+			draCount = api.SaturatingAdd(draCount, n)
 		}
 	}
-	return total
+	return scalar + float64(draCount)*milli
 }
 
 // rank turns per-node costs into 0-100 scores, cheapest highest. Equal costs
@@ -179,8 +244,9 @@ func rank(costs map[string]float64) map[string]float64 {
 }
 
 type priorityPackPlugin struct {
-	weight   int
-	resource v1.ResourceName
+	weight         int
+	resource       v1.ResourceName
+	draDeviceClass string
 }
 
 // New returns a prioritypack plugin instance.
@@ -189,9 +255,16 @@ func New(arguments framework.Arguments) framework.Plugin {
 	resource := DefaultResource
 	arguments.GetInt(&weight, WeightArg)
 	arguments.GetString(&resource, ResourceArg)
+	resName := v1.ResourceName(resource)
+	draClass := api.DefaultDRADeviceClass(resName)
+	if _, explicit := arguments[DRADeviceClassArg]; explicit {
+		draClass = ""
+		arguments.GetString(&draClass, DRADeviceClassArg)
+	}
 	return &priorityPackPlugin{
-		weight:   weight,
-		resource: v1.ResourceName(resource),
+		weight:         weight,
+		resource:       resName,
+		draDeviceClass: draClass,
 	}
 }
 
@@ -201,7 +274,7 @@ func (p *priorityPackPlugin) Name() string {
 
 // scores reports whether the task participates in priority packing.
 func (p *priorityPackPlugin) scores(task *api.TaskInfo) bool {
-	return task.Resreq.Get(p.resource) > 0 || task.InitResreq.Get(p.resource) > 0
+	return api.TaskMaxResourceRequest(task, p.resource, p.draDeviceClass) > 0
 }
 
 // sessionNodes maps each node to the session's record of it, which holds
@@ -224,7 +297,7 @@ func sessionNodes(session map[string]*api.NodeInfo, nodes []*api.NodeInfo) []*ap
 func (p *priorityPackPlugin) batchScores(task *api.TaskInfo, nodes []*api.NodeInfo) map[string]float64 {
 	costs := make(map[string]float64, len(nodes))
 	for _, node := range nodes {
-		costs[node.Name] = occupancyOf(node, p.resource).cost(task.Priority)
+		costs[node.Name] = occupancyOfWithDRA(node, p.resource, p.draDeviceClass).cost(task.Priority)
 	}
 	scores := rank(costs)
 	for node, score := range scores {
@@ -239,14 +312,14 @@ func (p *priorityPackPlugin) observe(nodes map[string]*api.NodeInfo) {
 	var total float64
 	var mixed int
 	for _, node := range nodes {
-		o := occupancyOf(node, p.resource)
+		o := occupancyOfWithDRA(node, p.resource, p.draDeviceClass)
 		if o.empty {
 			continue
 		}
 		if o.lowest < o.ceiling {
 			mixed++
 		}
-		total += capped(node, p.resource, o.ceiling)
+		total += cappedWithDRA(node, p.resource, p.draDeviceClass, o.ceiling)
 	}
 	cappedResource.WithLabelValues(string(p.resource)).Set(total / milli)
 	mixedNodes.WithLabelValues(string(p.resource)).Set(float64(mixed))

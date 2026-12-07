@@ -18,6 +18,7 @@ package binpack
 
 import (
 	"fmt"
+	"sort"
 	"strings"
 
 	v1 "k8s.io/api/core/v1"
@@ -45,15 +46,30 @@ const (
 	BinpackResources = "binpack.resources"
 	// BinpackResourcesPrefix is the key prefix for additional resource key name
 	BinpackResourcesPrefix = BinpackResources + "."
+	// BinpackDRADeviceClassesPrefix maps a binpack resource name to a DRA
+	// DeviceClass (for example, binpack.draDeviceClasses.nvidia.com/gpu: gpu.nvidia.com).
+	// When omitted, api.DefaultDRADeviceClass applies; setting "" disables DRA
+	// pairing for that resource.
+	BinpackDRADeviceClassesPrefix = "binpack.draDeviceClasses."
 
 	resourceFmt = "%s[%d]"
 )
 
 type priorityWeight struct {
-	BinPackingWeight    int
-	BinPackingCPU       int
-	BinPackingMemory    int
-	BinPackingResources map[v1.ResourceName]int
+	BinPackingWeight           int
+	BinPackingCPU              int
+	BinPackingMemory           int
+	BinPackingResources        map[v1.ResourceName]int
+	BinPackingDRADeviceClasses map[v1.ResourceName]string
+}
+
+func (w priorityWeight) draDeviceClass(resource v1.ResourceName) string {
+	if w.BinPackingDRADeviceClasses != nil {
+		if class, explicit := w.BinPackingDRADeviceClasses[resource]; explicit {
+			return class
+		}
+	}
+	return api.DefaultDRADeviceClass(resource)
 }
 
 func (w *priorityWeight) String() string {
@@ -110,10 +126,11 @@ func calculateWeight(args framework.Arguments) priorityWeight {
 	*/
 	// Values are initialized to 1.
 	weight := priorityWeight{
-		BinPackingWeight:    1,
-		BinPackingCPU:       1,
-		BinPackingMemory:    1,
-		BinPackingResources: make(map[v1.ResourceName]int),
+		BinPackingWeight:           1,
+		BinPackingCPU:              1,
+		BinPackingMemory:           1,
+		BinPackingResources:        make(map[v1.ResourceName]int),
+		BinPackingDRADeviceClasses: make(map[v1.ResourceName]string),
 	}
 
 	// Checks whether binpack.weight is provided or not, if given, modifies the value in weight struct.
@@ -149,6 +166,12 @@ func calculateWeight(args framework.Arguments) priorityWeight {
 			resourceWeight = 1
 		}
 		weight.BinPackingResources[v1.ResourceName(resource)] = resourceWeight
+		draKey := BinpackDRADeviceClassesPrefix + resource
+		if _, explicit := args[draKey]; explicit {
+			draClass := ""
+			args.GetString(&draClass, draKey)
+			weight.BinPackingDRADeviceClasses[v1.ResourceName(resource)] = strings.TrimSpace(draClass)
+		}
 	}
 
 	weight.BinPackingResources[v1.ResourceCPU] = weight.BinPackingCPU
@@ -169,9 +192,10 @@ func (bp *binpackPlugin) OnSessionOpen(ssn *framework.Session) {
 	if klog.V(4).Enabled() {
 		notFoundResource := []string{}
 		for resource := range bp.weight.BinPackingResources {
+			draClass := bp.weight.draDeviceClass(resource)
 			found := false
 			for _, nodeInfo := range ssn.Nodes {
-				if nodeInfo.Allocatable.Get(resource) > 0 {
+				if nodeInfo.EffectiveResourceAccounting(resource, draClass).Allocatable > 0 {
 					found = true
 					break
 				}
@@ -206,30 +230,46 @@ func (bp *binpackPlugin) OnSessionClose(ssn *framework.Session) {
 func BinPackingScore(task *api.TaskInfo, node *api.NodeInfo, weight priorityWeight) float64 {
 	score := 0.0
 	weightSum := 0
-	requested := task.Resreq
-	allocatable := node.Allocatable
-	useFutureOccupancy := !task.InitResreq.LessEqual(node.Idle, api.Zero)
 
-	for _, resource := range requested.ResourceNames() {
-		request := requested.Get(resource)
+	resources := make([]v1.ResourceName, 0, len(weight.BinPackingResources))
+	for resource := range weight.BinPackingResources {
+		resources = append(resources, resource)
+	}
+	sort.Slice(resources, func(i, j int) bool { return resources[i] < resources[j] })
+
+	useFutureOccupancy := !task.InitResreq.LessEqual(node.Idle, api.Zero)
+	if !useFutureOccupancy {
+		for _, resource := range resources {
+			draClass := weight.draDeviceClass(resource)
+			if draClass == "" || api.TaskDRACount(task, draClass) <= 0 {
+				continue
+			}
+			acct := node.EffectiveResourceAccounting(resource, draClass)
+			if api.TaskInitResourceRequest(task, resource, draClass) > acct.Idle {
+				useFutureOccupancy = true
+				break
+			}
+		}
+	}
+
+	for _, resource := range resources {
+		resourceWeight := weight.BinPackingResources[resource]
+		draClass := weight.draDeviceClass(resource)
+		request := api.TaskResourceRequest(task, resource, draClass)
 		if request == 0 {
 			continue
 		}
-		allocate := allocatable.Get(resource)
-		nodeUsed := node.Used.Get(resource)
+		acct := node.EffectiveResourceAccounting(resource, draClass)
+		allocate := acct.Allocatable
+		nodeUsed := acct.Used
 		baseline := "used"
 		if useFutureOccupancy {
-			futureIdle := node.Idle.Get(resource) + node.Releasing.Get(resource) - node.Pipelined.Get(resource)
+			futureIdle := acct.FutureIdle()
 			nodeUsed = allocate - futureIdle
 			if nodeUsed < 0 {
 				nodeUsed = 0
 			}
 			baseline = "future occupancy"
-		}
-
-		resourceWeight, found := weight.BinPackingResources[resource]
-		if !found {
-			continue
 		}
 
 		resourceScore, err := ResourceBinPackingScore(request, allocate, nodeUsed, resourceWeight)

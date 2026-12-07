@@ -104,8 +104,9 @@ const CapacityUpgradeLastAnnotation = "exa.ai/capacity-upgrade-last"
 
 type capacityUpgradeConf struct {
 	// DryRun logs the moves a pass would start without starting them.
-	DryRun      bool   `mapstructure:"dryRun"`
-	GpuResource string `mapstructure:"gpuResource"`
+	DryRun            bool    `mapstructure:"dryRun"`
+	GpuResource       string  `mapstructure:"gpuResource"`
+	GpuDraDeviceClass *string `mapstructure:"gpuDraDeviceClass"`
 	// NodeLabelKey, Order and UnlabeledRank define the capacity rank exactly
 	// as in the capacitycost plugin; keep them identical in the scheduler
 	// configuration so placement and migration agree on what is cheaper.
@@ -193,6 +194,10 @@ func newCapacityUpgradeConf() *capacityUpgradeConf {
 	return conf
 }
 
+func (c *capacityUpgradeConf) gpuDraDeviceClass() string {
+	return resolveGpuDraDeviceClass(v1.ResourceName(c.GpuResource), c.GpuDraDeviceClass)
+}
+
 func (c *capacityUpgradeConf) parse(configs map[string]interface{}) {
 	if len(configs) == 0 {
 		return
@@ -248,6 +253,12 @@ type capacityUpgradePlan struct {
 	zone         string
 	// nodes maps each target node to the GPU count placed on it.
 	nodes map[string]float64
+	// scalarNodes maps each target node to the scalar GPU count placed on it
+	// (independent of any configured DRA DeviceClass pairing).
+	scalarNodes map[string]float64
+	// draNodes maps each target node to the explicit DRA DeviceClass counts
+	// placed on it (empty when no explicit DRA claims are placed).
+	draNodes map[string]map[string]int64
 	// gpus is the group's total GPU count.
 	gpus float64
 	// displaced maps each target node to the pods running there that the
@@ -376,7 +387,7 @@ var victimsFnForCapacityUpgradeMoves = func(tasks []*api.TaskInfo) []*api.TaskIn
 	}
 	steps := advanceCapacityUpgradeMoves(idx, Session.Nodes, Session.Jobs, conf, time.Now(), sessionPredicate())
 	victims := applyMoveSteps(steps, sessionStore{})
-	recordShuffleEvictions(CapacityUpgradeStrategy, conf.EvictionCost.book(Session.Jobs, v1.ResourceName(conf.GpuResource), time.Now()), victims)
+	recordShuffleEvictions(CapacityUpgradeStrategy, conf.EvictionCost.bookWithDRA(Session.Jobs, v1.ResourceName(conf.GpuResource), conf.gpuDraDeviceClass(), time.Now()), victims)
 	return victims
 }
 
@@ -405,7 +416,7 @@ var victimsFnForCapacityUpgrade = func(tasks []*api.TaskInfo) []*api.TaskInfo {
 
 	idx := capacityUpgradeSessionIndex()
 	predicate := sessionPredicate()
-	plans := planCapacityUpgrades(Session.Nodes, Session.Jobs, running, conf, idx, time.Now(), predicate, sessionDemand(v1.ResourceName(conf.GpuResource), predicate))
+	plans := planCapacityUpgrades(Session.Nodes, Session.Jobs, running, conf, idx, time.Now(), predicate, sessionDemandWithDRA(v1.ResourceName(conf.GpuResource), conf.gpuDraDeviceClass(), predicate))
 
 	for _, plan := range plans {
 		pg := plan.job.PodGroup
@@ -452,9 +463,16 @@ func startCapacityUpgradeMove(plan capacityUpgradePlan, idx *capacityUpgradeInde
 		for _, pod := range plan.displaced[name] {
 			displaced = append(displaced, string(pod.Pod.UID))
 		}
+		var draCounts map[string]int64
+		var scalarGpus *float64
+		if len(plan.draNodes[name]) > 0 {
+			draCounts = cloneDRAIdle(plan.draNodes[name])
+			v := plan.scalarNodes[name]
+			scalarGpus = &v
+		}
 		return capacityHold{
 			Move: id, Group: group, Nodes: names, Movers: movers, Displaced: displaced, Identity: plan.identity,
-			Gpus: plan.nodes[name], Priority: plan.priority, Moves: plan.moves, Replica: plan.replica,
+			Gpus: plan.nodes[name], ScalarGpus: scalarGpus, DRACounts: draCounts, Priority: plan.priority, Moves: plan.moves, Replica: plan.replica,
 			Target: plan.target, From: plan.from, Until: until,
 		}
 	}
@@ -520,6 +538,7 @@ func planCapacityUpgrades(
 	demand pendingDemand,
 ) []capacityUpgradePlan {
 	gpu := v1.ResourceName(conf.GpuResource)
+	draClass := conf.gpuDraDeviceClass()
 	ranker := conf.ranker()
 	if ranker.MaxRank() <= 0 {
 		return nil
@@ -528,7 +547,7 @@ func planCapacityUpgrades(
 	// Target nodes per rank, restricted to labelled GPU nodes.
 	byRank := make(map[int][]*api.NodeInfo)
 	for _, node := range nodes {
-		if node.Node == nil || node.Allocatable.Get(gpu) <= 0 {
+		if node.Node == nil || node.EffectiveResourceAccounting(gpu, draClass).Allocatable <= 0 {
 			continue
 		}
 		if _, labelled := node.Node.Labels[conf.NodeLabelKey]; !labelled {
@@ -558,8 +577,8 @@ func planCapacityUpgrades(
 		return candidates[i].job.UID < candidates[j].job.UID
 	})
 
-	ledger := newUpgradeLedger(nodes, running, conf, idx, gpu)
-	book := conf.EvictionCost.book(jobs, gpu, now)
+	ledger := newUpgradeLedger(nodes, running, conf, idx, gpu, draClass)
+	book := conf.EvictionCost.bookWithDRA(jobs, gpu, draClass, now)
 	if conf.EvictionCost.orders(conf.MaxEvictionCostGpuSeconds) {
 		ledger.cost = book.Cost
 	}
@@ -592,7 +611,7 @@ func planCapacityUpgrades(
 			if len(targets) == 0 {
 				continue
 			}
-			placement = simulateUpgrade(targets, cand, conf, gpu, ledger, predicate, guard)
+			placement = simulateUpgrade(targets, cand, conf, gpu, draClass, ledger, predicate, guard)
 			if placement == nil {
 				continue
 			}
@@ -641,20 +660,22 @@ func planCapacityUpgrades(
 		}
 		ledger.commit(placement, cand.members)
 		plan := capacityUpgradePlan{
-			job:       cand.job,
-			members:   cand.members,
-			gang:      cand.gang,
-			replica:   cand.replica,
-			target:    nodes[placement.nodeNames()[0]].Node.Labels[conf.NodeLabelKey],
-			from:      cand.from,
-			zone:      placement.zone,
-			nodes:     placement.placed,
-			gpus:      cand.gpus / gpuMilli,
-			displaced: placement.displaced,
-			priority:  cand.priority,
-			identity:  cand.identity,
-			moves:     cand.moves + 1,
-			at:        now,
+			job:         cand.job,
+			members:     cand.members,
+			gang:        cand.gang,
+			replica:     cand.replica,
+			target:      nodes[placement.nodeNames()[0]].Node.Labels[conf.NodeLabelKey],
+			from:        cand.from,
+			zone:        placement.zone,
+			nodes:       placement.placed,
+			scalarNodes: placement.placedScalar,
+			draNodes:    placement.placedDRACounts,
+			gpus:        cand.gpus / gpuMilli,
+			displaced:   placement.displaced,
+			priority:    cand.priority,
+			identity:    cand.identity,
+			moves:       cand.moves + 1,
+			at:          now,
 		}
 		klog.V(4).Infof("capacityUpgrade: %s/%s fits rank %d", cand.job.Namespace, cand.job.Name, targetRank)
 		plans = append(plans, plan)
@@ -719,8 +740,12 @@ func capacityUpgradeCandidateFor(
 	idx *capacityUpgradeIndex,
 	now time.Time,
 ) (capacityUpgradeCandidate, bool) {
+	draClass := conf.gpuDraDeviceClass()
 	cand := capacityUpgradeCandidate{job: job}
 	if job.PodGroup == nil || len(job.Tasks) == 0 {
+		return cand, false
+	}
+	if draClass != "" && hasUnknownLiveDRAClaim(job) {
 		return cand, false
 	}
 	if idx.groups[job.PodGroup.Namespace+"/"+job.PodGroup.Name] {
@@ -741,12 +766,12 @@ func capacityUpgradeCandidateFor(
 		if task.Pod == nil {
 			return cand, false
 		}
-		if task.Resreq.Get(gpu) <= 0 && task.InitResreq.Get(gpu) <= 0 {
+		if api.TaskMaxResourceRequest(task, gpu, draClass) <= 0 {
 			// Non-GPU members (a launcher, a sidecar job) ride along with
 			// the gang but neither gate nor size the move.
 			continue
 		}
-		if task.Priority > conf.MaxVictimPriority || conf.shielded(task.Pod) {
+		if task.Priority > conf.MaxVictimPriority || conf.shielded(task.Pod) || hasUnmovableDRAClaim(task) {
 			return cand, false
 		}
 		sessionTask, isRunning := running[task.Pod.UID]
@@ -781,7 +806,7 @@ func capacityUpgradeCandidateFor(
 	if len(cand.members) == 0 || cand.maxRank == 0 {
 		return cand, false
 	}
-	cand.replicas = liveGpuTasks(job, gpu)
+	cand.replicas = liveGpuTasksWithDRA(job, gpu, draClass)
 	cand.replica = !cand.gang && cand.replicas > 1
 	if limit := conf.movesLimit(cand); limit > 0 && cand.moves >= limit {
 		return cand, false
@@ -804,7 +829,7 @@ func capacityUpgradeCandidateFor(
 		cand.started = podStartTime(pick.Pod)
 	}
 	for _, member := range cand.members {
-		cand.gpus += taskGpu(member, gpu)
+		cand.gpus += taskGpuWithDRA(member, gpu, draClass)
 		if conf.displaces(member.Priority) {
 			cand.idleOnly = true
 		}
@@ -844,7 +869,8 @@ func podGroupCooled(pg *api.PodGroup, conf *capacityUpgradeConf, now time.Time) 
 // in the pass already took, plus the displaceable pods no plan relies on
 // yet. No other running pod is part of it.
 type upgradeLedger struct {
-	idle map[string]*api.Resource
+	idle    map[string]*api.Resource
+	draIdle map[string]map[string]int64
 	// displaceable lists each node's pods a plan may evict to make room,
 	// lowest priority then smallest first; empty unless the displaced
 	// priority ceiling is set.
@@ -860,19 +886,21 @@ type upgradeLedger struct {
 // newUpgradeLedger seeds the ledger from the session: each node's idle
 // resources net of the GPUs held by moves in flight, and its displaceable
 // pods.
-func newUpgradeLedger(nodes map[string]*api.NodeInfo, running map[types.UID]*api.TaskInfo, conf *capacityUpgradeConf, idx *capacityUpgradeIndex, gpu v1.ResourceName) *upgradeLedger {
+func newUpgradeLedger(nodes map[string]*api.NodeInfo, running map[types.UID]*api.TaskInfo, conf *capacityUpgradeConf, idx *capacityUpgradeIndex, gpu v1.ResourceName, draClass string) *upgradeLedger {
 	ledger := &upgradeLedger{
 		idle:         make(map[string]*api.Resource, len(nodes)),
+		draIdle:      make(map[string]map[string]int64, len(nodes)),
 		displaceable: make(map[string][]*api.TaskInfo),
 		taken:        make(map[types.UID]bool),
 	}
 	for _, node := range nodes {
-		idle := node.Idle.Clone()
-		if outstanding := idx.outstanding(node.Name); outstanding > 0 {
-			idle.SetScalar(gpu, max(idle.Get(gpu)-outstanding, 0))
-		}
+		idle, dra := nodeIdleWithDRA(node)
+		subtractHoldFromIdle(node, idle, dra, idx, gpu, draClass)
 		ledger.idle[node.Name] = idle
-		if pods := displaceablePods(node, running, conf, idx, gpu); len(pods) > 0 {
+		if len(dra) > 0 {
+			ledger.draIdle[node.Name] = dra
+		}
+		if pods := displaceablePods(node, running, conf, idx, gpu, draClass); len(pods) > 0 {
 			ledger.displaceable[node.Name] = pods
 		}
 	}
@@ -888,7 +916,7 @@ func newUpgradeLedger(nodes map[string]*api.NodeInfo, running map[types.UID]*api
 // running), never the node-local clones: Session.Evict reconciles the task
 // it is handed against the node's copy, so handing it the copy itself
 // corrupts the node's accounting.
-func displaceablePods(node *api.NodeInfo, running map[types.UID]*api.TaskInfo, conf *capacityUpgradeConf, idx *capacityUpgradeIndex, gpu v1.ResourceName) []*api.TaskInfo {
+func displaceablePods(node *api.NodeInfo, running map[types.UID]*api.TaskInfo, conf *capacityUpgradeConf, idx *capacityUpgradeIndex, gpu v1.ResourceName, draClass string) []*api.TaskInfo {
 	if conf.MaxDisplacedPriority == nil {
 		return nil
 	}
@@ -896,7 +924,7 @@ func displaceablePods(node *api.NodeInfo, running map[types.UID]*api.TaskInfo, c
 	for _, task := range node.Tasks {
 		// A pod whose GPUs are all DRA devices a taint keeps every
 		// extended resource request off frees nothing.
-		if task.Pod == nil || !conf.displaces(task.Priority) || releasableGpu(node, task, gpu) <= 0 || conf.shielded(task.Pod) {
+		if task.Pod == nil || !conf.displaces(task.Priority) || releasableGpuWithDRA(node, task, gpu, draClass) <= 0 || conf.shielded(task.Pod) {
 			continue
 		}
 		uid := task.Pod.UID
@@ -913,7 +941,7 @@ func displaceablePods(node *api.NodeInfo, running map[types.UID]*api.TaskInfo, c
 		if pods[i].Priority != pods[j].Priority {
 			return pods[i].Priority < pods[j].Priority
 		}
-		if gi, gj := releasableGpu(node, pods[i], gpu), releasableGpu(node, pods[j], gpu); gi != gj {
+		if gi, gj := releasableGpuWithDRA(node, pods[i], gpu, draClass), releasableGpuWithDRA(node, pods[j], gpu, draClass); gi != gj {
 			return gi < gj
 		}
 		return pods[i].Name < pods[j].Name
@@ -927,6 +955,9 @@ func displaceablePods(node *api.NodeInfo, running map[types.UID]*api.TaskInfo, c
 func (l *upgradeLedger) commit(placement *capacityUpgradePlacement, movers []*api.TaskInfo) {
 	for node, idle := range placement.idle {
 		l.idle[node] = idle
+	}
+	for node, dra := range placement.draIdle {
+		l.draIdle[node] = dra
 	}
 	for _, pods := range placement.displaced {
 		for _, pod := range pods {
@@ -953,9 +984,16 @@ func (l *upgradeLedger) anyTaken(tasks []*api.TaskInfo) bool {
 type capacityUpgradePlacement struct {
 	// placed maps each target node to the GPU count placed on it.
 	placed map[string]float64
-	zone   string
+	// placedScalar maps each target node to the scalar GPU count placed on it.
+	placedScalar map[string]float64
+	// placedDRACounts maps each target node to explicit DRA device counts
+	// placed on it per DeviceClass.
+	placedDRACounts map[string]map[string]int64
+	zone            string
 	// idle is the ledger's idle map for the touched nodes after placement.
 	idle map[string]*api.Resource
+	// draIdle is the ledger's per-DeviceClass idle map for touched nodes.
+	draIdle map[string]map[string]int64
 	// displaced maps each target node to the pods the placement relies on
 	// evicting there.
 	displaced map[string][]*api.TaskInfo
@@ -985,6 +1023,7 @@ func simulateUpgrade(
 	cand capacityUpgradeCandidate,
 	conf *capacityUpgradeConf,
 	gpu v1.ResourceName,
+	draClass string,
 	ledger *upgradeLedger,
 	predicate capacityUpgradePredicate,
 	guard *demandGuard,
@@ -1008,11 +1047,11 @@ func simulateUpgrade(
 	ordered := make([]*api.TaskInfo, len(cand.members))
 	copy(ordered, cand.members)
 	sort.SliceStable(ordered, func(i, j int) bool {
-		return taskGpu(ordered[i], gpu) > taskGpu(ordered[j], gpu)
+		return taskGpuWithDRA(ordered[i], gpu, draClass) > taskGpuWithDRA(ordered[j], gpu, draClass)
 	})
 
 	for _, zone := range zoneNames {
-		placement := simulateUpgradeInZone(zones[zone], ordered, cand, gpu, ledger, predicate, guard)
+		placement := simulateUpgradeInZone(zones[zone], ordered, cand, gpu, draClass, ledger, predicate, guard)
 		if placement != nil {
 			placement.zone = zone
 			return placement
@@ -1028,7 +1067,8 @@ type upgradeTarget struct {
 	// idle is what this group may claim without evicting anyone further:
 	// the ledger's idle plus the GPUs of its own members running here and
 	// of the pods it already displaces.
-	idle *api.Resource
+	idle    *api.Resource
+	draIdle map[string]int64
 	// queue holds the node's displaceable pods nothing relies on yet, in
 	// the ledger's order.
 	queue []*api.TaskInfo
@@ -1037,10 +1077,23 @@ type upgradeTarget struct {
 	// ledger is the ledger's idle for the node, which only this group's
 	// placements reduce; later plans in the pass never count on GPUs the
 	// mover has yet to release.
-	ledger *api.Resource
-	placed float64
+	ledger          *api.Resource
+	draLedger       map[string]int64
+	placed          float64
+	placedScalar    float64
+	placedDRACounts map[string]int64
 	// cost is the ledger's; see upgradeLedger.
 	cost func(*api.TaskInfo) float64
+}
+
+func (t *upgradeTarget) idleGpu(gpu v1.ResourceName, draClass string) float64 {
+	total := t.idle.Get(gpu)
+	if draClass != "" {
+		if ext, ok := t.node.DRAExtendedResources[gpu]; !ok || ext.DeviceClass != draClass {
+			total += float64(t.draIdle[draClass]) * gpuMilli
+		}
+	}
+	return total
 }
 
 // subClamped subtracts rr from r dimension by dimension, flooring at zero:
@@ -1061,49 +1114,204 @@ func subClamped(r, rr *api.Resource) {
 // own, else the largest, so as few pods and GPUs as possible are disturbed.
 // With an eviction cost, only the pods of the priority that are cheapest per
 // GPU of the shortfall they cover are candidates.
-func (t *upgradeTarget) makeRoom(need *api.Resource, gpu v1.ResourceName) (displaced, rest []*api.TaskInfo, ok bool) {
+func (t *upgradeTarget) makeRoom(need *api.Resource, draNeed map[string]*api.DRAResource, gpu v1.ResourceName, draClass string) (displaced, rest []*api.TaskInfo, ok bool) {
 	idle := t.idle.Clone()
+	draIdle := cloneDRAIdle(t.draIdle)
+	if draIdle == nil && len(draNeed) > 0 {
+		draIdle = map[string]int64{}
+	}
 	rest = append(rest, t.queue...)
-	for !need.LessEqual(idle, api.Zero) {
+	for !resourcesFitNode(t.node, need, draNeed, idle, draIdle, gpu, draClass) {
 		if len(rest) == 0 {
 			return nil, nil, false
 		}
-		shortfall := need.Get(gpu) - idle.Get(gpu)
+		// Find the lowest priority level that contains at least one pod able
+		// to reduce an unmet resource requirement; never evict a pod whose
+		// freed resources cannot help any shortage (e.g. legacy GPU pods for
+		// a DRA-only shortage on a non-aliased hybrid node).
+		targetPrio := int32(0)
+		haveHelpful := false
+		haveGpuHelper := false
+		for _, pod := range rest {
+			if haveHelpful && pod.Priority != targetPrio {
+				break
+			}
+			covered, totalShort := gpuShortfallCovered(t.node, pod, need, draNeed, idle, draIdle, gpu, draClass)
+			if !podHelpsUnmetNeed(t.node, pod, need, draNeed, idle, draIdle, gpu, draClass, covered) {
+				continue
+			}
+			if !haveHelpful {
+				targetPrio = pod.Priority
+				haveHelpful = true
+			}
+			if totalShort > 0 && covered > 0 {
+				haveGpuHelper = true
+			}
+		}
+		if !haveHelpful {
+			return nil, nil, false
+		}
 		cheapest := math.Inf(1)
-		for i := 0; t.cost != nil && i < len(rest) && rest[i].Priority == rest[0].Priority; i++ {
-			cheapest = math.Min(cheapest, t.costPerGpu(rest[i], shortfall, gpu))
+		if t.cost != nil {
+			for _, pod := range rest {
+				if pod.Priority < targetPrio {
+					continue
+				}
+				if pod.Priority > targetPrio {
+					break
+				}
+				covered, totalShort := gpuShortfallCovered(t.node, pod, need, draNeed, idle, draIdle, gpu, draClass)
+				if !podHelpsUnmetNeed(t.node, pod, need, draNeed, idle, draIdle, gpu, draClass, covered) {
+					continue
+				}
+				if haveGpuHelper && covered <= 0 {
+					continue
+				}
+				cheapest = math.Min(cheapest, t.costForCovered(pod, covered, totalShort))
+			}
 		}
 		pick := -1
 		for i, pod := range rest {
-			if pod.Priority != rest[0].Priority {
+			if pod.Priority < targetPrio {
+				continue
+			}
+			if pod.Priority > targetPrio {
 				break
 			}
-			if t.cost != nil && t.costPerGpu(pod, shortfall, gpu) > cheapest {
+			covered, totalShort := gpuShortfallCovered(t.node, pod, need, draNeed, idle, draIdle, gpu, draClass)
+			if !podHelpsUnmetNeed(t.node, pod, need, draNeed, idle, draIdle, gpu, draClass, covered) {
+				continue
+			}
+			if haveGpuHelper && covered <= 0 {
+				continue
+			}
+			if t.cost != nil && t.costForCovered(pod, covered, totalShort) > cheapest {
 				continue
 			}
 			pick = i
-			if releasableGpu(t.node, pod, gpu) >= shortfall {
+			if totalShort > 0 && covered >= totalShort {
 				break
 			}
 		}
 		if pick < 0 {
-			pick = 0
+			return nil, nil, false
 		}
-		idle.Add(t.node.Releasable(rest[pick]))
+		releaseIntoIdle(t.node, idle, draIdle, rest[pick], gpu, draClass)
 		displaced = append(displaced, rest[pick])
 		rest = append(rest[:pick], rest[pick+1:]...)
 	}
 	return displaced, rest, true
 }
 
-// costPerGpu is the pod's eviction cost per GPU of the shortfall it covers:
-// GPUs beyond the shortfall buy nothing. A pod freeing no GPU while GPUs
-// are short costs +Inf; with no GPU shortfall it costs its full price.
-func (t *upgradeTarget) costPerGpu(pod *api.TaskInfo, shortfall float64, gpu v1.ResourceName) float64 {
+// gpuShortfallCovered computes the remaining GPU shortfall across the node's
+// scalar and DRA GPU buckets (combined when KEP-5004 aliased, separate
+// otherwise) and how much of that shortfall releasing pod actually covers.
+func gpuShortfallCovered(
+	node *api.NodeInfo,
+	pod *api.TaskInfo,
+	need *api.Resource,
+	draNeed map[string]*api.DRAResource,
+	idle *api.Resource,
+	draIdle map[string]int64,
+	gpu v1.ResourceName,
+	draClass string,
+) (covered, totalShortfall float64) {
+	if isKEP5004Aliased(node, gpu, draClass) {
+		jointNeed := need.Get(gpu) + float64(draReqCount(draNeed, draClass))*gpuMilli
+		avail := min(idle.Get(gpu), float64(draIdle[draClass])*gpuMilli)
+		totalShortfall = max(jointNeed-avail, 0)
+		covered = min(releasableGpuWithDRA(node, pod, gpu, draClass), totalShortfall)
+		return covered, totalShortfall
+	}
+	scalarShort := max(need.Get(gpu)-idle.Get(gpu), 0)
+	var draShort float64
+	if d := draReqCount(draNeed, draClass); d > draIdle[draClass] {
+		draShort = float64(d-draIdle[draClass]) * gpuMilli
+	}
+	totalShortfall = scalarShort + draShort
+	scalarUnusable := pod.Resreq.Get(gpu) - node.Releasable(pod).Get(gpu)
+	scalarRel := max(taskGpuNeed(pod, gpu).Get(gpu)-scalarUnusable, 0)
+	var draRel float64
+	if draClass != "" {
+		draRel = float64(node.EffectiveDRAReleasable(pod, draClass)) * gpuMilli
+	}
+	covered = min(scalarRel, scalarShort) + min(draRel, draShort)
+	return covered, totalShortfall
+}
+
+// podHelpsUnmetNeed reports whether releasing pod reduces at least one unmet
+// requirement in resourcesFitNode.
+func podHelpsUnmetNeed(
+	node *api.NodeInfo,
+	pod *api.TaskInfo,
+	need *api.Resource,
+	draNeed map[string]*api.DRAResource,
+	idle *api.Resource,
+	draIdle map[string]int64,
+	gpu v1.ResourceName,
+	draClass string,
+	gpuCovered float64,
+) bool {
+	if gpuCovered > 0 {
+		return true
+	}
+	relScalar := node.Releasable(pod)
+	if need.MilliCPU > idle.MilliCPU && relScalar.MilliCPU > 0 {
+		return true
+	}
+	if need.Memory > idle.Memory && relScalar.Memory > 0 {
+		return true
+	}
+	for r, reqQty := range need.ScalarResources {
+		if r == gpu {
+			continue
+		}
+		if reqQty > idle.Get(r) && relScalar.Get(r) > 0 {
+			return true
+		}
+	}
+	for class, req := range draNeed {
+		if req == nil || req.Count <= 0 || draIdle[class] >= req.Count {
+			continue
+		}
+		if node.EffectiveDRAReleasable(pod, class) > 0 {
+			return true
+		}
+		for res, ext := range node.DRAExtendedResources {
+			if ext.DeviceClass == class && relScalar.Get(res) > 0 {
+				return true
+			}
+		}
+	}
+	for res, ext := range node.DRAExtendedResources {
+		if ext.DeviceClass == "" {
+			continue
+		}
+		jointMilli := need.Get(res) + float64(draReqCount(draNeed, ext.DeviceClass))*gpuMilli
+		if jointMilli <= 0 {
+			continue
+		}
+		shortScalar := jointMilli > idle.Get(res)
+		shortDRA := false
+		if _, hasClass := node.DRADeviceClasses[ext.DeviceClass]; hasClass {
+			shortDRA = int64(math.Ceil(jointMilli/gpuMilli)) > draIdle[ext.DeviceClass]
+		}
+		if shortScalar || shortDRA {
+			if relScalar.Get(res) > 0 || node.EffectiveDRAReleasable(pod, ext.DeviceClass) > 0 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// costForCovered is the pod's eviction cost per GPU of the shortfall it
+// actually covers: GPUs beyond the shortfall or in an unrelated pool buy
+// nothing. With no GPU shortfall it costs its full price.
+func (t *upgradeTarget) costForCovered(pod *api.TaskInfo, covered, shortfall float64) float64 {
 	if shortfall <= 0 {
 		return t.cost(pod)
 	}
-	covered := math.Min(releasableGpu(t.node, pod, gpu), shortfall)
 	if covered <= 0 {
 		return math.Inf(1)
 	}
@@ -1115,6 +1323,7 @@ func simulateUpgradeInZone(
 	ordered []*api.TaskInfo,
 	cand capacityUpgradeCandidate,
 	gpu v1.ResourceName,
+	draClass string,
 	ledger *upgradeLedger,
 	predicate capacityUpgradePredicate,
 	guard *demandGuard,
@@ -1128,9 +1337,13 @@ func simulateUpgradeInZone(
 			continue
 		}
 		idle := ledger.idle[node.Name].Clone()
+		draIdle := cloneDRAIdle(ledger.draIdle[node.Name])
 		for _, member := range cand.members {
 			if member.NodeName == node.Name {
-				idle.Add(node.Releasable(member))
+				if len(member.DRAResreq) > 0 && draIdle == nil {
+					draIdle = map[string]int64{}
+				}
+				releaseIntoIdle(node, idle, draIdle, member, gpu, draClass)
 			}
 		}
 		queue := make([]*api.TaskInfo, 0, len(ledger.displaceable[node.Name]))
@@ -1139,7 +1352,15 @@ func simulateUpgradeInZone(
 				queue = append(queue, pod)
 			}
 		}
-		targets = append(targets, &upgradeTarget{node: node, idle: idle, queue: queue, ledger: ledger.idle[node.Name].Clone(), cost: ledger.cost})
+		targets = append(targets, &upgradeTarget{
+			node:      node,
+			idle:      idle,
+			draIdle:   draIdle,
+			queue:     queue,
+			ledger:    ledger.idle[node.Name].Clone(),
+			draLedger: cloneDRAIdle(ledger.draIdle[node.Name]),
+			cost:      ledger.cost,
+		})
 	}
 
 	for _, member := range ordered {
@@ -1147,7 +1368,7 @@ func simulateUpgradeInZone(
 		// Prefer nodes with the most idle GPUs so a gang spreads over as
 		// few nodes as possible; ties go to name for determinism.
 		sort.SliceStable(targets, func(i, j int) bool {
-			ii, ij := targets[i].idle.Get(gpu), targets[j].idle.Get(gpu)
+			ii, ij := targets[i].idleGpu(gpu, draClass), targets[j].idleGpu(gpu, draClass)
 			if ii != ij {
 				return ii > ij
 			}
@@ -1159,14 +1380,14 @@ func simulateUpgradeInZone(
 		// nothing is displaced that did not have to be.
 		place := func(displace bool) bool {
 			for _, target := range targets {
-				fits := need.LessEqual(target.idle, api.Zero)
+				fits := resourcesFitNode(target.node, need, member.DRAResreq, target.idle, target.draIdle, gpu, draClass)
 				if fits == displace {
 					continue
 				}
 				displaced, rest := []*api.TaskInfo(nil), target.queue
 				if displace {
 					var ok bool
-					if displaced, rest, ok = target.makeRoom(need, gpu); !ok {
+					if displaced, rest, ok = target.makeRoom(need, member.DRAResreq, gpu, draClass); !ok {
 						continue
 					}
 				}
@@ -1176,13 +1397,40 @@ func simulateUpgradeInZone(
 					}
 				}
 				for _, pod := range displaced {
-					target.idle.Add(target.node.Releasable(pod))
+					if len(pod.DRAResreq) > 0 && target.draIdle == nil {
+						target.draIdle = map[string]int64{}
+					}
+					releaseIntoIdle(target.node, target.idle, target.draIdle, pod, gpu, draClass)
 				}
 				target.queue = rest
 				target.displaced = append(target.displaced, displaced...)
-				target.idle.Sub(need)
-				subClamped(target.ledger, need)
-				target.placed += need.Get(gpu) / gpuMilli
+				consumeFromIdle(target.node, target.idle, target.draIdle, need, member.DRAResreq, gpu, draClass)
+				consumeFromIdleClamped(target.node, target.ledger, target.draLedger, need, member.DRAResreq, gpu, draClass)
+				target.placed += taskGpuWithDRA(member, gpu, draClass) / gpuMilli
+				target.placedScalar += need.Get(gpu) / gpuMilli
+				for class, req := range member.DRAResreq {
+					if req != nil && req.Count > 0 {
+						if target.placedDRACounts == nil {
+							target.placedDRACounts = map[string]int64{}
+						}
+						target.placedDRACounts[class] += req.Count
+					}
+				}
+				// Persist secondary KEP-5004 scalar device demand (e.g. scalar
+				// NICs served by a DeviceClass) in placedDRACounts so hold
+				// coverage, displacement, and admission protect the aliased
+				// physical pool identically for scalar and explicit DRA forms.
+				for res, ext := range target.node.DRAExtendedResources {
+					if res == gpu || ext.DeviceClass == "" {
+						continue
+					}
+					if qty := need.Get(res); qty > 0 {
+						if target.placedDRACounts == nil {
+							target.placedDRACounts = map[string]int64{}
+						}
+						target.placedDRACounts[ext.DeviceClass] += int64(math.Ceil(qty / gpuMilli))
+					}
+				}
 				return true
 			}
 			return false
@@ -1193,16 +1441,26 @@ func simulateUpgradeInZone(
 	}
 
 	placement := &capacityUpgradePlacement{
-		placed:    map[string]float64{},
-		idle:      make(map[string]*api.Resource),
-		displaced: map[string][]*api.TaskInfo{},
+		placed:          map[string]float64{},
+		placedScalar:    map[string]float64{},
+		placedDRACounts: map[string]map[string]int64{},
+		idle:            make(map[string]*api.Resource),
+		draIdle:         make(map[string]map[string]int64),
+		displaced:       map[string][]*api.TaskInfo{},
 	}
 	for _, target := range targets {
 		if target.placed <= 0 {
 			continue
 		}
 		placement.placed[target.node.Name] = target.placed
+		placement.placedScalar[target.node.Name] = target.placedScalar
+		if len(target.placedDRACounts) > 0 {
+			placement.placedDRACounts[target.node.Name] = target.placedDRACounts
+		}
 		placement.idle[target.node.Name] = target.ledger
+		if len(target.draLedger) > 0 {
+			placement.draIdle[target.node.Name] = target.draLedger
+		}
 		if len(target.displaced) > 0 {
 			placement.displaced[target.node.Name] = target.displaced
 		}

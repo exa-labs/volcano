@@ -153,9 +153,18 @@ func sortedJoin(set map[string]bool) string {
 
 // clone copies the ledger, so a drain can be simulated without committing it.
 func (l *drainLedger) clone() *drainLedger {
-	out := &drainLedger{idle: make(map[string]*api.Resource, len(l.idle)), drained: map[string]bool{}, filled: map[string]bool{}}
+	out := &drainLedger{
+		nodes:   l.nodes,
+		idle:    make(map[string]*api.Resource, len(l.idle)),
+		draIdle: make(map[string]map[string]int64, len(l.draIdle)),
+		drained: map[string]bool{},
+		filled:  map[string]bool{},
+	}
 	for name, idle := range l.idle {
 		out.idle[name] = idle.Clone()
+	}
+	for name, dra := range l.draIdle {
+		out.draIdle[name] = cloneDRAIdle(dra)
 	}
 	for name := range l.drained {
 		out.drained[name] = true
@@ -166,9 +175,10 @@ func (l *drainLedger) clone() *drainLedger {
 	return out
 }
 
-// book prices jobs with the gate's defaults.
-func (g evictionCostGate) book(jobs map[api.JobID]*api.JobInfo, gpu v1.ResourceName, now time.Time) *evictioncost.Book {
-	return evictioncost.NewBook(jobs, gpu, g.Defaults, now)
+// bookWithDRA prices jobs with the gate's defaults and an explicit DRA
+// DeviceClass paired with gpu.
+func (g evictionCostGate) bookWithDRA(jobs map[api.JobID]*api.JobInfo, gpu v1.ResourceName, draClass string, now time.Time) *evictioncost.Book {
+	return evictioncost.NewBookWithDRA(jobs, gpu, draClass, g.Defaults, now)
 }
 
 // price is a decision's eviction cost. total orders decisions; gated is what
@@ -200,9 +210,9 @@ func (g evictionCostGate) victimsPrice(book *evictioncost.Book, victims []*api.T
 }
 
 // drainPrice is a drain's eviction cost per GPU it frees.
-func (g evictionCostGate) drainPrice(book *evictioncost.Book, source *api.NodeInfo, victims []*api.TaskInfo, gpu v1.ResourceName) price {
+func (g evictionCostGate) drainPrice(book *evictioncost.Book, source *api.NodeInfo, victims []*api.TaskInfo, gpu v1.ResourceName, draClass string) price {
 	p := g.victimsPrice(book, victims)
-	if freed := source.Used.Get(gpu) / gpuMilli; freed > 0 {
+	if freed := source.EffectiveResourceAccounting(gpu, draClass).Used / gpuMilli; freed > 0 {
 		p.total, p.gated = p.total/freed, p.gated/freed
 	}
 	return p
@@ -231,5 +241,6 @@ func displacedCost(conf *capacityUpgradeConf, jobs map[api.JobID]*api.JobInfo, n
 	if !conf.EvictionCost.orders(conf.MaxEvictionCostGpuSeconds) {
 		return nil
 	}
-	return conf.EvictionCost.book(jobs, v1.ResourceName(conf.GpuResource), now).Cost
+	gpu := v1.ResourceName(conf.GpuResource)
+	return conf.EvictionCost.bookWithDRA(jobs, gpu, conf.gpuDraDeviceClass(), now).Cost
 }
